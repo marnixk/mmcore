@@ -1112,6 +1112,15 @@ static int path_is_dir(const char *path)
 	return path && path[0] && mmb_vfs_exists(path) && mmb_vfs_size(path) < 0;
 }
 
+/* The Open/Save dialog filters to Basic sources while a Basic program is being
+ * edited, but offers every file for an untitled buffer (EDIT with no argument
+ * or File > New) or a non-Basic document (#1554). */
+static int dialog_filter_basic(void)
+{
+	mmb_ed_tab *t = cur_tab();
+	return t && t->path[0] && path_is_basic(t->path);
+}
+
 static void pick_walk(const char *dir, int depth)
 {
 	char list[2048];
@@ -4761,7 +4770,8 @@ static void open_dialog(int which)
 	if (which == DLG_OPEN || which == DLG_SAVEAS)
 	{
 		fd_focus = FD_FOCUS_NAME;
-		fd_copy(ed_fd_mask, sizeof(ed_fd_mask), "*.BAS");
+		fd_copy(ed_fd_mask, sizeof(ed_fd_mask),
+			dialog_filter_basic() ? "*.BAS" : "*");
 		fd_copy(fd_dir, sizeof(fd_dir), mmb_vfs_cwd());
 		if (which == DLG_SAVEAS && cur_tab() && cur_tab()->path[0])
 		{
