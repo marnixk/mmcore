@@ -244,6 +244,69 @@ def test_editor_new_file_save_asks_for_name(kernel_image):
         con.stop()
 
 
+def test_editor_untitled_open_lists_all_files(kernel_image):
+    """#1554: EDIT with no argument is untitled, so Open lists every file."""
+    con = MMBasicConsole(kernel_image)
+    con.start()
+    try:
+        _write_lines(con, "ONLYBAS.BAS", ["PRINT 1"])
+        _write_lines(con, "NOTES.TXT", ["hello"])
+        con.drain(quiet=0.1)
+        con._ser.sendall(b"EDIT\r")
+        untitled = _plain(con.drain(quiet=0.8).decode(errors="replace"))
+        assert "UNTITLED" in untitled
+        seen = _keys(con, bytes([1]) + b"fo", quiet=0.7)
+        up = seen.upper()
+        assert "Name" in seen
+        assert "ONLYBAS.BAS" in up
+        assert "NOTES.TXT" in up
+        _keys(con, b"\x1b", quiet=0.5)
+        _quit(con)
+    finally:
+        con.stop()
+
+
+def test_editor_bas_open_still_filters_basic_files(kernel_image):
+    """#1554: editing a .BAS file keeps the Basic-only Open filter."""
+    con = MMBasicConsole(kernel_image)
+    con.start()
+    try:
+        _write_lines(con, "KEEPBAS.BAS", ["PRINT 1"])
+        _write_lines(con, "LIB.INC", ["PRINT 2"])
+        _write_lines(con, "DOC1554.TXT", ["note"])
+        _edit(con, "KEEPBAS.BAS")
+        seen = _keys(con, bytes([1]) + b"fo", quiet=0.7)
+        up = seen.upper()
+        assert "KEEPBAS.BAS" in up
+        assert "LIB.INC" in up
+        assert "DOC1554.TXT" not in up
+        _keys(con, b"\x1b", quiet=0.5)
+        _quit(con)
+    finally:
+        con.stop()
+
+
+def test_editor_untitled_save_lists_all_and_keeps_extension(kernel_image):
+    """#1554: an untitled Save As lists all files and saves a non-.BAS name."""
+    con = MMBasicConsole(kernel_image)
+    con.start()
+    try:
+        _write_lines(con, "SEEN1554.TXT", ["hello"])
+        _edit(con, "ANCHOR.BAS")
+        _keys(con, bytes([1]) + b"fn", quiet=0.5)
+        _keys(con, b"PRINT 321")
+        dlg = _save(con, quiet=0.7)
+        assert "Name" in dlg or "Save As" in dlg
+        assert "SEEN1554.TXT" in dlg.upper()
+        _keys(con, b"NOTES.TXT\r", quiet=0.8)
+        _quit(con)
+        listing = con.send_line("DIR")
+        assert "NOTES.TXT" in listing
+        assert _read_bas(con, "NOTES.TXT") == "PRINT 321"
+    finally:
+        con.stop()
+
+
 def test_editor_untitled_quit_asks_save_or_discard(kernel_image):
     """Dirty untitled quit must confirm; Discard leaves without writing a file."""
     con = MMBasicConsole(kernel_image)
