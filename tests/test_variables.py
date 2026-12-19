@@ -361,6 +361,70 @@ def test_global_float_does_not_capture_default_integer_param(console):
     assert got == ["g=6", "outer=4.5"], out
 
 
+def test_omitted_untyped_param_bound_under_explicit(console):
+    """#1566: an omitted untyped parameter whose type comes from OPTION
+    DEFAULT is bound under OPTION EXPLICIT instead of ?UNDECLARED."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 SUB F(X)",
+        '40 PRINT "x="; X',
+        "50 END SUB",
+        "60 F()",
+        '70 PRINT "done"',
+        "80 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["x=0", "done"], out
+
+
+def test_omitted_suffixed_param_bound_under_explicit(console):
+    """#1566: an omitted suffixed parameter is bound under OPTION EXPLICIT."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 SUB G(X%)",
+        '40 PRINT "x="; X%',
+        "50 END SUB",
+        "60 G()",
+        '70 PRINT "done"',
+        "80 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["x=0", "done"], out
+
+
+def test_omitted_untyped_function_param_bound_under_explicit(console):
+    """#1566: the same binding applies to FUNCTION parameters."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 FUNCTION H(N)",
+        "40 H = N + 1",
+        "50 END FUNCTION",
+        "60 PRINT H()",
+        '70 PRINT "done"',
+        "80 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["1", "done"], out
+
+
 def test_error_in_sub_restores_caller_local(console):
     """#692: a trapped error unwinds the SUB frame, so the caller's LOCAL
     binding comes back before the ON ERROR handler runs."""

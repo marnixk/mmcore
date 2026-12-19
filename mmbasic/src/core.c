@@ -2873,9 +2873,10 @@ static int call_named_sub_si(const char *name, int si, int cache_args)
 		else
 		{
 			/* One lookup serves the save, the type binding and the store.
-			 * A declared scalar type is created even for an omitted
-			 * argument, exactly as bind_scalar_arg() used to do. */
-			if (!v && (i < narg || G.subs[si].arg_type[i] != 0))
+			 * Every scalar parameter is created even for an omitted
+			 * argument, including untyped/suffixed ones whose type comes
+			 * from the suffix or OPTION DEFAULT (#1566). */
+			if (!v)
 				v = mmb_find_var_ref(G.subs[si].args[i],
 						     G.subs[si].args[i], atype, 1, 0,
 						     &idx);
