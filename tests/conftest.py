@@ -6,6 +6,7 @@ import subprocess
 import pytest
 
 from harness import MMBasicConsole, qemu_usb_net_args
+from harness.qemu_harness import _acquire_qemu_lane, _release_qemu_lane
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KERNEL = os.path.join(REPO_ROOT, "console", "kernel8.img")
@@ -140,6 +141,24 @@ def _qemu_exclusive(request) -> bool:
     ``harness/qemu_harness.py``).
     """
     return request.node.get_closest_marker("qemu_exclusive") is not None
+
+
+@pytest.fixture(autouse=True)
+def _qemu_lane_for_exclusive_test(request):
+    """Hold the QEMU lane exclusively for the whole of a marked test (#1518).
+
+    A per-test ``qemu_exclusive`` marker must take the lane itself, even when
+    a module-scoped console already holds it shared. The lane lock is
+    re-entrant and upgrades/downgrades the process-wide lock as needed.
+    """
+    if not _qemu_exclusive(request):
+        yield
+        return
+    _acquire_qemu_lane(True)
+    try:
+        yield
+    finally:
+        _release_qemu_lane(exclusive=True)
 
 
 @pytest.fixture(scope="module")
