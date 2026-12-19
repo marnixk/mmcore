@@ -243,6 +243,124 @@ def test_local_fresh_with_many_globals(console):
     assert lines == ["3", "7", "400"], out
 
 
+def test_local_float_does_not_break_nested_integer_param(console):
+    """#1557: a caller's LOCAL FLOAT must not capture a nested SUB's same-named
+    untyped (default integer) parameter."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 SUB HB(C, R)",
+        '40 PRINT "hb"; C; ","; R',
+        "50 END SUB",
+        "60 SUB MID",
+        "70 HB(1, 2)",
+        "80 END SUB",
+        "90 SUB TOP",
+        "100 LOCAL FLOAT S, C",
+        "110 C = 0.5",
+        "120 MID",
+        '130 PRINT "top c="; C',
+        "140 END SUB",
+        "150 TOP",
+        '160 PRINT "done"',
+        "170 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["hb1,2", "top c=0.5", "done"], out
+
+
+def test_nested_params_shadow_caller_locals_across_types(console):
+    """#1557: string/float/integer locals in a caller must not capture
+    same-named parameters of a nested SUB, and caller locals survive."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 SUB LEAF(I, T, F AS FLOAT)",
+        "40 PRINT \"leaf\"; I; \",\"; T; \",\"; F",
+        "50 I = I + 10 : T = T + 1 : F = F + 0.25",
+        "60 PRINT \"leaf2\"; I; \",\"; T; \",\"; F",
+        "70 END SUB",
+        "80 SUB MID",
+        "90 LEAF(3, 4, 2.5)",
+        "100 END SUB",
+        "110 SUB TOP",
+        "120 LOCAL FLOAT I, F",
+        "130 LOCAL STRING T",
+        "140 I = 1.5 : F = 9.5 : T = \"outer\"",
+        "150 MID",
+        '160 PRINT "top"; I; ","; T; ","; F',
+        "170 END SUB",
+        "180 TOP",
+        "190 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["leaf3,4,2.5", "leaf213,5,2.75", "top1.5,outer,9.5"], out
+
+
+def test_nested_params_shadow_caller_locals_reverse_types(console):
+    """#1557: an integer caller local must not capture a nested SUB's
+    AS FLOAT / AS STRING parameters of the same name."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 SUB LEAF(F AS FLOAT, S AS STRING)",
+        '40 PRINT "leaf"; F; ","; S',
+        "50 END SUB",
+        "60 SUB MID",
+        "70 LEAF(2.5, \"inner\")",
+        "80 END SUB",
+        "90 SUB TOP",
+        "100 LOCAL INTEGER F",
+        "110 LOCAL INTEGER S",
+        "120 F = 7 : S = 8",
+        "130 MID",
+        '140 PRINT "top"; F; ","; S',
+        "150 END SUB",
+        "160 TOP",
+        "170 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["leaf2.5,inner", "top7,8"], out
+
+
+def test_global_float_does_not_capture_default_integer_param(console):
+    """#1557: the same scope leak through a global of another type."""
+    assert console.send_line("NEW") == ""
+    lines = [
+        "10 OPTION EXPLICIT",
+        "20 OPTION DEFAULT INTEGER",
+        "30 DIM FLOAT G",
+        "40 G = 4.5",
+        "50 SUB SHOW(G)",
+        '60 PRINT "g="; G',
+        "70 END SUB",
+        "80 SHOW(6)",
+        '90 PRINT "outer="; G',
+        "100 END",
+    ]
+    for line in lines:
+        assert console.send_line(line) == ""
+    out = console.send_line("RUN")
+    assert "?" not in out, out
+    got = [ln.strip() for ln in out.replace("\r", "\n").split("\n") if ln.strip()]
+    assert got == ["g=6", "outer=4.5"], out
+
+
 def test_error_in_sub_restores_caller_local(console):
     """#692: a trapped error unwinds the SUB frame, so the caller's LOCAL
     binding comes back before the ON ERROR handler runs."""

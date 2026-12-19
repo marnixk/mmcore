@@ -53,39 +53,58 @@ class HarnessError(RuntimeError):
 # garbage. Every live console holds this lane: ordinary consoles take a shared
 # lock (many may run together), while a test marked ``qemu_exclusive`` holds it
 # exclusively so no other QEMU instance competes for CPU. The lock is
-# re-entrant within a process (a module and its per-test consoles overlap).
+# re-entrant within a process (a module and its per-test consoles overlap); an
+# exclusive acquire upgrades the process-wide shared lock and the release
+# downgrades it again when shared consoles remain (#1518).
 _QEMU_LANE_LOCK = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     ".pytest-qemu.lock",
 )
 _lane_guard = threading.RLock()
-_lane_count = 0
+_lane_shared = 0
+_lane_exclusive = 0
 _lane_fh = None
 
 
 def _acquire_qemu_lane(exclusive: bool) -> None:
-    global _lane_count, _lane_fh
+    global _lane_shared, _lane_exclusive, _lane_fh
     if fcntl is None:
         return
     with _lane_guard:
-        if _lane_count == 0:
+        if _lane_fh is None:
             _lane_fh = open(_QEMU_LANE_LOCK, "w")
-            fcntl.flock(_lane_fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        _lane_count += 1
+            fcntl.flock(
+                _lane_fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            )
+        elif exclusive and _lane_exclusive == 0:
+            fcntl.flock(_lane_fh.fileno(), fcntl.LOCK_EX)
+        if exclusive:
+            _lane_exclusive += 1
+        else:
+            _lane_shared += 1
 
 
-def _release_qemu_lane() -> None:
-    global _lane_count, _lane_fh
+def _release_qemu_lane(exclusive: bool = False) -> None:
+    global _lane_shared, _lane_exclusive, _lane_fh
     if fcntl is None:
         return
     with _lane_guard:
-        if _lane_count == 0:
+        if exclusive:
+            if _lane_exclusive == 0:
+                return
+            _lane_exclusive -= 1
+        else:
+            if _lane_shared == 0:
+                return
+            _lane_shared -= 1
+        if _lane_fh is None:
             return
-        _lane_count -= 1
-        if _lane_count == 0 and _lane_fh is not None:
+        if _lane_shared == 0 and _lane_exclusive == 0:
             fcntl.flock(_lane_fh.fileno(), fcntl.LOCK_UN)
             _lane_fh.close()
             _lane_fh = None
+        elif _lane_exclusive == 0:
+            fcntl.flock(_lane_fh.fileno(), fcntl.LOCK_SH)
 
 
 def qemu_usb_net_args(
@@ -280,7 +299,7 @@ class MMBasicConsole:
             self._qemu_log_fh = None
         if self._lane_held:
             self._lane_held = False
-            _release_qemu_lane()
+            _release_qemu_lane(self.exclusive)
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     def __enter__(self) -> "MMBasicConsole":
