@@ -46,15 +46,17 @@ def numbered(lines):
     return out
 
 
-def run(mmb_bin, program, root, timeout=60):
-    env = dict(os.environ, MMB_DRIVE_ROOT=str(root))
+def run(mmb_bin, program, root, timeout=60, env=None):
+    full_env = dict(os.environ, MMB_DRIVE_ROOT=str(root))
+    if env:
+        full_env.update(env)
     proc = subprocess.run(
         [mmb_bin],
         input=program if program.endswith("\n") else program + "\n",
         text=True,
         capture_output=True,
         timeout=timeout,
-        env=env,
+        env=full_env,
     )
     return proc.stdout + proc.stderr
 
@@ -129,8 +131,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
         elif self.path.startswith("/slow"):
-            time.sleep(2.0)
+            t0 = time.time()
+            time.sleep(getattr(self.server, "slow_delay", 2.0))
             self._send(200, b"LATE")
+            t1 = time.time()
+            if hasattr(self.server, "timings"):
+                self.server.timings.append(
+                    (int(t0 * 1e6), int(t1 * 1e6)))
         elif self.path.startswith("/echo"):
             self._send(
                 200,
@@ -165,6 +172,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 def http_srv():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.records = []
+    srv.timings = []
     srv.daemon_threads = True
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -204,6 +212,7 @@ def https_srv(tmp_path):
     cert, key = _make_cert(tmp_path)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.records = []
+    srv.timings = []
     srv.daemon_threads = True
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(cert), str(key))
@@ -215,6 +224,64 @@ def https_srv(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture()
+def https_slow_handshake(tmp_path):
+    """A TLS server that stalls before the handshake, recording its window."""
+    cert, key = _make_cert(tmp_path)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key))
+    ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(1)
+    port = ls.getsockname()[1]
+    timings = []
+
+    def serve():
+        conn = None
+        t0 = None
+        try:
+            conn, _ = ls.accept()
+            conn.settimeout(10)
+            t0 = time.time()
+            time.sleep(0.45)
+            tls = ctx.wrap_socket(conn, server_side=True)
+            try:
+                tls.recv(4096)
+                body = b"SLOW-HANDSHAKE"
+                tls.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                    b"Content-Length: %d\r\n\r\n%s"
+                    % (len(body), body)
+                )
+            except OSError:
+                pass
+            finally:
+                try:
+                    tls.close()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            if t0 is not None:
+                timings.append(
+                    (int(t0 * 1e6), int(time.time() * 1e6)))
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield port, timings
+    finally:
+        ls.close()
         thread.join(timeout=5)
 
 
@@ -1050,6 +1117,80 @@ def test_low_level_tls_client(mmb, https_srv, tmp_path):
     assert "LEN=" in out
     assert "HELLO" in out
     assert "?WEB" not in out
+
+
+def _max_mix_gap_us(trace_path, start_us, end_us):
+    with open(trace_path) as fh:
+        stamps = [int(line) for line in fh if line.strip()]
+    inside = [t for t in stamps if start_us <= t <= end_us]
+    assert inside, "no mmb_play_mix calls during the slow HTTPS transfer"
+    before = [t for t in stamps if t < start_us]
+    after = [t for t in stamps if t > end_us]
+    assert before and after, "mix trace missing bracketing calls"
+    window = [before[-1]] + inside + [after[0]]
+    return max(b - a for a, b in zip(window, window[1:]))
+
+
+def test_https_slow_response_keeps_audio_pumping(mmb, https_srv, tmp_path):
+    """#1572: native OpenSSL must not block audio/Juke during a slow response."""
+    srv, cert = https_srv
+    _tls_available(mmb, srv, tmp_path)
+    port = _port(srv)
+    root = tmp_path / "root"
+    (root / "C").mkdir(parents=True)
+    (root / "C" / "CA.PEM").write_bytes(cert.read_bytes())
+    trace = tmp_path / "mix.trace"
+    srv.slow_delay = 0.45
+    srv.timings.clear()
+    program = "\n".join(
+        [
+            'WEB TLS CA "C:/CA.PEM"',
+            "WEB TIMEOUT 3000",
+            "PAUSE 100",
+            'r$ = WEB$(HTTP GET "https://localhost:%d/slow")' % port,
+            'PRINT "BODY="; r$',
+            "PAUSE 100",
+            "RUN",
+        ]
+    )
+    out = run(mmb, program, root, env={"MMCORE_MIX_TRACE": str(trace)})
+    assert "BODY=LATE" in out, out[-800:]
+    assert "?WEB" not in out, out[-800:]
+    assert srv.timings, "slow response was never served"
+    start_us, end_us = srv.timings[0]
+    assert end_us - start_us >= 300_000, srv.timings
+    gap = _max_mix_gap_us(trace, start_us, end_us)
+    assert gap < 20000, "audio mix gap during HTTPS response: %.1f ms" % (
+        gap / 1000)
+
+
+def test_https_slow_handshake_keeps_audio_pumping(mmb, https_slow_handshake,
+                                                  tmp_path):
+    """#1572: native OpenSSL must not block audio/Juke during TLS handshake."""
+    srv_port, timings = https_slow_handshake
+    program = "\n".join(
+        [
+            "WEB TLS NOVERIFY",
+            "WEB TIMEOUT 3000",
+            "PAUSE 100",
+            'r$ = WEB$(HTTP GET "https://localhost:%d/text")' % srv_port,
+            'PRINT "BODY="; r$',
+            "PAUSE 100",
+            "RUN",
+        ]
+    )
+    trace = tmp_path / "mix.trace"
+    out = run(mmb, program, tmp_path, env={"MMCORE_MIX_TRACE": str(trace)})
+    if "TLS unavailable" in out:
+        pytest.skip("native build has no TLS stack (OpenSSL not found)")
+    assert "BODY=SLOW-HANDSHAKE" in out, out[-800:]
+    assert "?WEB" not in out, out[-800:]
+    assert timings, "slow handshake server never finished"
+    start_us, end_us = timings[0]
+    assert end_us - start_us >= 300_000, timings
+    gap = _max_mix_gap_us(trace, start_us, end_us)
+    assert gap < 20000, "audio mix gap during HTTPS handshake: %.1f ms" % (
+        gap / 1000)
 
 
 # ---- low-level client ------------------------------------------------
