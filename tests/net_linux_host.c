@@ -17,9 +17,27 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fails;
+static int poll_calls;
+
+/* mmb_wlan_connect() yields to the console poll loop while it waits. The host
+ * test links net_linux.c alone, so record poll calls with a stub. */
+void mmb_poll(void)
+{
+	poll_calls++;
+}
+
+static unsigned long long mono_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (unsigned long long)ts.tv_sec * 1000 +
+	       (unsigned long long)ts.tv_nsec / 1000000;
+}
 
 /* net_linux.c asks mmb_net_kind() what OPTION configured; production sets this
  * up in mmb_init(). The discovery tests only need the zeroed option fields. */
@@ -52,6 +70,16 @@ int main(int argc, char **argv)
 	int virtual_eth = (argc > 1 && strcmp(argv[1], "virtual_eth") == 0);
 	int lease_eth = (argc > 1 && strcmp(argv[1], "lease_eth") == 0);
 	int lease_late = (argc > 1 && strcmp(argv[1], "lease_late") == 0);
+	int iw_real = (argc > 1 && strcmp(argv[1], "iw_real") == 0);
+	int wpa_real = (argc > 1 && strcmp(argv[1], "wpa_real") == 0);
+	int reconnect_slow =
+	    (argc > 1 && strcmp(argv[1], "reconnect_slow") == 0);
+	int reconnect_reachable =
+	    (argc > 1 && strcmp(argv[1], "reconnect_reachable") == 0);
+	int assoc_gate = (argc > 1 && strcmp(argv[1], "assoc_gate") == 0);
+	int dhcp_bg = (argc > 1 && strcmp(argv[1], "dhcp_bg") == 0);
+	int connect_yields =
+	    (argc > 1 && strcmp(argv[1], "connect_yields") == 0);
 	int n;
 	char buf[256];
 
@@ -294,6 +322,164 @@ int main(int argc, char **argv)
 			CHECK(strstr(all, "ssid=\"StuckNet\"") != 0,
 			      "ssid is saved before the helpers run");
 		}
+		if (fails)
+			return 1;
+		printf("all checks passed\n");
+		return 0;
+	}
+
+	if (iw_real || wpa_real)
+	{
+		n = mmb_wlan_scan(ssids, 16);
+		CHECK(n == 2, "captured scan output yields only the two SSIDs");
+		if (n == 2)
+		{
+			CHECK(strcmp(ssids[0], "HomeNet") == 0,
+			      "first captured SSID");
+			CHECK(strcmp(ssids[1], "Cafe Guest") == 0,
+			      "second captured SSID with its space");
+		}
+		if (fails)
+			return 1;
+		printf("all checks passed\n");
+		return 0;
+	}
+
+	if (reconnect_slow)
+	{
+		const char *dhcp_mark = getenv("MMB_NET_DHCP_MARK");
+		unsigned long long start = mono_ms();
+		unsigned long long max_call = 0;
+		int calls = 0;
+		FILE *f;
+
+		while (mono_ms() - start < 1600)
+		{
+			unsigned long long t0 = mono_ms();
+			unsigned long long dt;
+
+			(void)mmb_wlan_start("SavedNet", "secret");
+			dt = mono_ms() - t0;
+			if (dt > max_call)
+				max_call = dt;
+			calls++;
+			usleep(10000);
+		}
+		CHECK(calls > 1, "reconnect was polled repeatedly");
+		CHECK(max_call < 1500,
+		      "no main-thread helper call blocked for seconds");
+		f = dhcp_mark ? fopen(dhcp_mark, "r") : 0;
+		CHECK(f == 0, "udhcpc did not run before association");
+		if (f)
+			fclose(f);
+		CHECK(mmb_wlan_radio_pending() == 1,
+		      "the reconnect window is still open");
+		if (fails)
+			return 1;
+		printf("all checks passed\n");
+		return 0;
+	}
+
+	if (reconnect_reachable)
+	{
+		const char *marker = getenv("MMB_NET_WLAN_READY");
+		unsigned long long start = mono_ms();
+		int connected = 0;
+
+		while (mono_ms() - start < 4000)
+		{
+			if (mmb_wlan_start("SavedNet", "secret") == 0)
+			{
+				connected = 1;
+				break;
+			}
+			if (!mmb_wlan_radio_pending())
+				break;
+			usleep(10000);
+		}
+		CHECK(connected == 1,
+		      "a reachable network still connects within its budget");
+		CHECK(mmb_wlan_radio_pending() == 0,
+		      "pending clears once the lease lands");
+		CHECK(marker != 0, "the lease marker path is set");
+		if (fails)
+			return 1;
+		printf("all checks passed\n");
+		return 0;
+	}
+
+	if (assoc_gate)
+	{
+		const char *dhcp_mark = getenv("MMB_NET_DHCP_MARK");
+		unsigned long long start = mono_ms();
+		FILE *f;
+
+		while (mono_ms() - start < 400)
+		{
+			(void)mmb_wlan_start("SavedNet", "secret");
+			usleep(10000);
+		}
+		f = dhcp_mark ? fopen(dhcp_mark, "r") : 0;
+		CHECK(f == 0,
+		      "udhcpc waits until wpa_state=COMPLETED");
+		if (f)
+			fclose(f);
+		CHECK(mmb_wlan_radio_pending() == 1,
+		      "association retries remain pending");
+		if (fails)
+			return 1;
+		printf("all checks passed\n");
+		return 0;
+	}
+
+	if (dhcp_bg)
+	{
+		const char *started = getenv("MMB_NET_DHCP_STARTED");
+		unsigned long long t0 = mono_ms();
+		unsigned long long wait_start;
+		FILE *f = 0;
+
+		CHECK(mmb_wlan_start("SavedNet", "secret") != 0,
+		      "the first attempt remains pending while DHCP runs");
+		CHECK(mono_ms() - t0 < 1500,
+		      "a slow udhcpc does not block the main thread");
+		wait_start = mono_ms();
+		while (mono_ms() - wait_start < 1500)
+		{
+			f = started ? fopen(started, "r") : 0;
+			if (f)
+				break;
+			usleep(20000);
+		}
+		CHECK(f != 0, "background udhcpc was spawned");
+		if (f)
+			fclose(f);
+		if (fails)
+			return 1;
+		printf("all checks passed\n");
+		return 0;
+	}
+
+	if (connect_yields)
+	{
+		const char *dhcp_mark = getenv("MMB_NET_DHCP_MARK");
+		unsigned long long start = mono_ms();
+		unsigned long long elapsed;
+		FILE *f;
+		int rc;
+
+		poll_calls = 0;
+		rc = mmb_wlan_connect("SavedNet", "secret");
+		elapsed = mono_ms() - start;
+		CHECK(rc != 0, "an unreachable manual connect fails");
+		CHECK(poll_calls > 0,
+		      "mmb_wlan_connect yields through mmb_poll while waiting");
+		CHECK(elapsed < 3000,
+		      "manual connect honours its shortened budget");
+		f = dhcp_mark ? fopen(dhcp_mark, "r") : 0;
+		CHECK(f == 0, "manual connect does not run DHCP unassociated");
+		if (f)
+			fclose(f);
 		if (fails)
 			return 1;
 		printf("all checks passed\n");
