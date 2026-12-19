@@ -175,21 +175,27 @@ static void sleep_until_us(unsigned long long target_us)
 	}
 }
 
-/* Wait for the single display-grid boundary, bounded to at most one frame.
- * sdl_pace_step() has already advanced next_us to the boundary this present
- * belongs to, so this is the same clock that gated the present, not a second
- * frame timer. A stale grid (long pause, mode change) is already resynced by
- * the step; the cap keeps an odd clock from ever slipping two frames. */
+/* Wait for the single display-grid boundary this present belongs to, bounded
+ * to at most one frame. sdl_pace_step() has already advanced next_us to the
+ * *following* boundary, so the boundary just crossed is next_us - period.
+ * Waiting against next_us itself would sleep a whole frame and return exactly
+ * as the next poll is due, cascading one present per program line under
+ * continuous dirty marks (#1568). A stale grid (long pause, mode change) is
+ * already resynced by the step, so the crossed boundary is now (no wait); the
+ * cap keeps an odd clock from ever slipping two frames. */
 static void present_align_wait(void)
 {
 	unsigned long long now = pace_now_us();
-	unsigned long long target = s_pace.next_us;
+	unsigned long long target;
+	unsigned long long period = s_pace.period_us ?
+					    s_pace.period_us :
+					    sdl_video_frame_period_us();
 	unsigned long long cap;
 
-	if (!s_pace.valid || !target)
+	if (!s_pace.valid || !s_pace.next_us)
 		return;
-	cap = now + (s_pace.period_us ? s_pace.period_us :
-				       sdl_video_frame_period_us());
+	target = s_pace.next_us > period ? s_pace.next_us - period : now;
+	cap = now + period;
 	if (target > cap)
 		target = cap;
 	if (target > now)
@@ -792,9 +798,10 @@ static void flush_present(int align)
 	dst.h = dh;
 	SDL_RenderCopy(s_ren, s_tex, 0, &dst);
 	/* #1380: only a renderer that copies straight into scanout needs the
-	 * copy to start at a display-grid boundary. The wait is the same grid
-	 * that gated the present (sdl_pace_step above), not a second clock.
-	 * Accelerated/composited renderers skip it and stay stall-free. */
+	 * copy to start at a display-grid boundary. The wait targets the same
+	 * grid boundary that gated the present (sdl_pace_step above), not a
+	 * second clock, and does not sleep past it (#1568). Accelerated/
+	 * composited renderers skip it and stay stall-free. */
 	if (align)
 	{
 		mmb_frame_prof_wait_begin();

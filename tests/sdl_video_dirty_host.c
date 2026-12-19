@@ -1,6 +1,6 @@
 /*
  * Host test for native/sdl_video.c dirty-rectangle presentation and present
- * pacing (#1080, #1367, #1380).
+ * pacing (#1080, #1367, #1380, #1568).
  *
  * A graphics-heavy program changes only a small part of the screen between
  * presents. sdl_video_present() must convert and upload a small list of
@@ -210,8 +210,9 @@ static void check_present_alignment(void)
 	CHECK(fake_now_us == before, "accelerated present does not wait");
 	CHECK(fake_sleeps == 0, "accelerated present never sleeps");
 
-	/* Software/KMS: every paced present lands on a grid boundary, so the
-	 * scanout copy starts at the top of a display frame. */
+	/* Software/KMS: every paced present lands on the grid boundary, and
+	 * waits only against the boundary it already crossed rather than
+	 * sleeping a whole frame past it (#1568). */
 	sdl_video_set_present_align(1);
 	fake_now_us = 5000000;
 	sdl_video_present_now();
@@ -219,43 +220,49 @@ static void check_present_alignment(void)
 	next_draw = fake_now_us;
 	fake_sleeps = 0;
 	fake_slept_us = 0;
-	sdl_video_mark_dirty_rect(1, 1, 2, 2);
-	while (fake_now_us < start + 2000000ull)
 	{
-		if (fake_now_us >= next_draw)
-		{
-			sdl_video_mark_dirty_rect(1, 1, 2, 2);
-			next_draw += 16000;
-		}
-		sdl_video_present();
-		if (sdl_video_dirty_count() == 0)
-		{
-			if (!first)
-			{
-				unsigned long long gap = fake_now_us - last;
+		int pending = 0;
 
-				if (gap < min_gap)
-					min_gap = gap;
-				if (gap > max_gap)
-					max_gap = gap;
+		while (fake_now_us < start + 2000000ull)
+		{
+			if (fake_now_us >= next_draw)
+			{
+				sdl_video_mark_dirty_rect(1, 1, 2, 2);
+				next_draw += 16000;
+				pending = 1;
 			}
-			first = 0;
-			last = fake_now_us;
-			presents++;
-		}
-		else
+			if (sdl_video_present_due())
+				sdl_video_present();
+			if (pending && sdl_video_dirty_count() == 0)
+			{
+				pending = 0;
+				if (!first)
+				{
+					unsigned long long gap =
+						fake_now_us - last;
+
+					if (gap < min_gap)
+						min_gap = gap;
+					if (gap > max_gap)
+						max_gap = gap;
+				}
+				first = 0;
+				last = fake_now_us;
+				presents++;
+			}
 			fake_now_us += 500;
+		}
 	}
 	CHECK(presents >= 118 && presents <= 121,
 	      "aligned: one present per display frame");
-	CHECK(min_gap >= period - 1, "aligned: presents are one period apart");
+	CHECK(min_gap >= period - 500,
+	      "aligned: presents stay one display frame apart");
 	CHECK(max_gap <= period + 500, "aligned: no dropped-frame stutter");
-	CHECK(fake_sleeps == presents, "aligned: every present waits");
-	CHECK(fake_slept_us <= (unsigned long long)presents * period,
-	      "aligned: each wait is at most one frame");
+	CHECK(fake_sleeps == 0 && fake_slept_us == 0,
+	      "aligned: present does not sleep past the crossed boundary");
 
-	/* A stall resyncs to now and waits at most one frame; it must not fire
-	 * a backlog of catch-up presents. */
+	/* A stall resyncs to now and presents at once; it must not fire a
+	 * backlog of catch-up presents. */
 	fake_now_us += 10 * period;
 	sdl_video_mark_dirty_rect(1, 1, 2, 2);
 	stalled = fake_now_us;
@@ -264,11 +271,82 @@ static void check_present_alignment(void)
 	CHECK(fake_now_us - stalled <= period,
 	      "stalled aligned wait is at most one frame");
 	sdl_video_mark_dirty_rect(1, 1, 2, 2);
+	CHECK(sdl_video_present_due() == 0,
+	      "next poll is not immediately due after a present");
 	before = fake_now_us;
-	sdl_video_present();
-	CHECK(fake_now_us - before >= period - 1,
+	{
+		int pending = 1;
+
+		while (fake_now_us < before + 2 * period && pending)
+		{
+			fake_now_us += 500;
+			if (sdl_video_present_due())
+				sdl_video_present();
+			if (sdl_video_dirty_count() == 0)
+				pending = 0;
+		}
+		CHECK(!pending, "next boundary consumes the rect");
+	}
+	CHECK(fake_now_us - before >= period - 500,
 	      "no catch-up burst after a stall");
-	CHECK(sdl_video_dirty_count() == 0, "next boundary consumes the rect");
+
+	sdl_video_set_present_clock(NULL, NULL);
+	sdl_video_set_present_align(0);
+}
+
+/* #1568: dirty marks on every fake-clock tick (simulating a visible-page LINE
+ * loop that marks a rect on every program line) must still present once per
+ * display frame, not once per poll, and must not sleep a frame per line. */
+static void check_aligned_continuous_dirty(void)
+{
+	unsigned long long period = sdl_video_frame_period_us();
+	const unsigned long long tick = 100;
+	unsigned long long start, last = 0, min_gap = ~0ull, max_gap = 0;
+	int presents = 0, polls = 0, first = 1;
+
+	sdl_video_set_present_clock(fake_clock, fake_sleep);
+	sdl_video_set_present_align(1);
+	fake_now_us = 7000000;
+	sdl_video_present_now();
+	start = fake_now_us;
+	fake_sleeps = 0;
+	fake_slept_us = 0;
+	while (fake_now_us < start + 2000000ull)
+	{
+		sdl_video_mark_dirty_rect(1, 1, 2, 2);
+		polls++;
+		if (sdl_video_present_due())
+		{
+			sdl_video_present();
+			if (sdl_video_dirty_count() == 0)
+			{
+				if (!first)
+				{
+					unsigned long long gap =
+						fake_now_us - last;
+
+					if (gap < min_gap)
+						min_gap = gap;
+					if (gap > max_gap)
+						max_gap = gap;
+				}
+				first = 0;
+				last = fake_now_us;
+				presents++;
+			}
+		}
+		fake_now_us += tick;
+	}
+	CHECK(presents >= 119 && presents <= 121,
+	      "continuous dirty: one present per display frame");
+	CHECK(polls > 1000 && presents * 20 < polls,
+	      "continuous dirty: one present per frame, not per poll");
+	CHECK(min_gap >= period - tick,
+	      "continuous dirty: presents never land in the same frame");
+	CHECK(max_gap <= period + tick,
+	      "continuous dirty: no dropped-frame stutter");
+	CHECK(fake_sleeps == 0 && fake_slept_us == 0,
+	      "continuous dirty: aligned present does not sleep past boundary");
 
 	sdl_video_set_present_clock(NULL, NULL);
 	sdl_video_set_present_align(0);
@@ -370,6 +448,7 @@ int main(void)
 
 	check_present_pacing();
 	check_present_alignment();
+	check_aligned_continuous_dirty();
 
 	sdl_video_close();
 
