@@ -117,7 +117,7 @@ def test_listing_skips_preview_and_shows_icon(native_mmcore, hub, tmp_path,
     assert "/info/jetpack/HERO.PNG" in hub.requests, hub.requests
     assert "/info/jetpack/shot1.png" in hub.requests, hub.requests
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "?SYNTAX" not in out, out
 
 
@@ -132,7 +132,7 @@ def test_scrolling_cached_list_makes_no_requests(native_mmcore, hub, tmp_path):
     s.snapshot("scrolled.ppm")
     assert hub.requests == [], hub.requests
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "?SYNTAX" not in out, out
 
 
@@ -269,9 +269,9 @@ def test_detail_loads_about_path(native_mmcore, hub, tmp_path):
     s.key("enter")
     s.wait_ms(800)
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "?SYNTAX" not in out, out
-    # run() replays the session, so each catalogue load fetches the file once.
+    # One HUB session fetches the catalogue and about once per load.
     assert hub.requests.count("/info/jetpack/about.txt") == hub.requests.count(
         "/index.json") > 0, hub.requests
 
@@ -286,7 +286,7 @@ def test_tabs_left_right(native_mmcore, hub, tmp_path):
     s.wait_ms(180)
     back = s.snapshot("back.ppm")
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "?SYNTAX" not in out, out
     assert not _same(listing, other), "Right did not change the tab"
     assert _same(listing, back), "Left did not restore the ALL tab"
@@ -305,7 +305,7 @@ def test_enter_detail_esc_keeps_selection(native_mmcore, hub, tmp_path):
     s.wait_ms(180)
     back = s.snapshot("back.ppm")
     s.quit()
-    s.run()
+    s.wait()
     assert not _same(first, second), "Down did not move the selection"
     assert not _same(second, detail), "Enter did not open the detail page"
     assert _same(second, back), "Esc did not return to the same selection"
@@ -332,7 +332,7 @@ def test_remove_no_keeps_and_yes_deletes(native_mmcore, hub, tmp_path):
     s.text("y")
     s.wait_ms(400)
     s.quit()
-    s.run()
+    s.wait()
     assert not os.path.exists(path), "Y did not remove the file"
 
 
@@ -346,7 +346,7 @@ def test_remove_on_not_installed_does_nothing(native_mmcore, hub, tmp_path):
     s.wait_ms(180)
     after = s.snapshot("after.ppm")
     s.quit()
-    s.run()
+    s.wait()
     assert _same(before, after), "Del opened remove for a not-installed app"
     assert not os.path.exists(os.path.join(root, "C", "APPS",
                                            "puzzle.APP"))
@@ -383,7 +383,7 @@ def test_offline_error_and_esc_leave(native_mmcore, tmp_path):
     s.wait_ms(200)
     left = s.snapshot("left.ppm")
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert err.data != left.data, "Esc did not leave the HUB screen"
     assert "?HUB" not in out, out
 
@@ -428,7 +428,7 @@ def test_switching_console_keeps_hub_state(native_mmcore, hub, tmp_path):
     s.wait_ms(300)
     hub_back = s.snapshot("hub-back.ppm")
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "?SYNTAX" not in out, out
     assert not _same(hub_before, other), "HUB stayed on the forwarded screen"
     assert _same(hub_before, hub_back), \
@@ -448,7 +448,7 @@ def test_second_hub_instance_is_refused(native_mmcore, hub, tmp_path):
     s.wait_ms(300)
     hub_back = s.snapshot("hub-back.ppm")
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "?HUB: already running" in out, out
     assert _same(hub_before, hub_back), \
         "a refused second HUB disturbed the running one"
@@ -572,7 +572,7 @@ def test_sparse_metadata_hides_empty_fields(native_mmcore, hub, tmp_path):
     s.wait_ms(400)
     full = s.snapshot("full.ppm")
     s.quit()
-    out = s.run()
+    out = s.wait()
 
     assert "?HUB" not in out, out
     assert not _same(bare, full)
@@ -643,7 +643,7 @@ def test_offline_cached_list_shows_and_run_works(native_mmcore, hub, tmp_path):
     ran = s.mark("ran")
     s.wait_mark(ran)
     s.quit()
-    out = s.run()
+    out = s.wait()
     assert "JETPACK RAN" in out, out
     assert "?HUB" not in out, out
 
@@ -661,7 +661,7 @@ def test_offline_install_is_disabled(native_mmcore, hub, tmp_path):
     s.wait_ms(350)
     after = s.snapshot("offline-note.ppm")
     s.quit()
-    out = s.run()
+    out = s.wait()
 
     assert not _same(before, after), "OFFLINE note did not appear"
     assert not os.path.exists(app), "offline INSTALL wrote the app"
