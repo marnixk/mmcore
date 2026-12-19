@@ -47,6 +47,15 @@ static int s_p;
 static int s_clip;
 static int s_x0, s_y0, s_x1, s_y1;
 
+/* Keep audio/background yields serviced during the per-pixel chrome blits,
+ * slices, tiles and glyph draws, which are a large part of a HUB full-frame
+ * paint (#1571). mmb_net_pump() rate-limits itself. */
+static void chrome_pump(void *ctx)
+{
+	(void)ctx;
+	mmb_net_pump();
+}
+
 static int chrome_variant(int p)
 {
 	if (p >= 2 && (p % 2) == 0)
@@ -108,6 +117,7 @@ static void chrome_stretch(chrome_img *im, int sx0, int sy0, int sw, int sh,
 	{
 		int sy = sy0 + (int)((long)y * sh / dh);
 
+		mmb_net_pump();
 		if (sy < 0)
 			sy = 0;
 		if (sy >= im->h)
@@ -151,7 +161,8 @@ static int chrome_load_one(chrome_img *im, int p)
 		else
 			return 0;
 	}
-	if (mmb_png_decode_rgba(data, n, &pix, &w, &h) != 0 || !pix)
+	if (mmb_png_decode_rgba_pump(data, n, &pix, &w, &h,
+				     chrome_pump, 0) != 0 || !pix)
 		return 0;
 	im->pix = pix;
 	im->w = w;
@@ -198,6 +209,7 @@ void hub_chrome_load(int p)
 		im->name = k_names[i];
 		im->tried = 1;
 		chrome_load_one(im, p);
+		mmb_net_pump();
 	}
 }
 
@@ -298,6 +310,7 @@ int hub_chrome_slice(const char *name, int x, int y, int w, int h, int slice2)
 	{
 		int sy, src_h;
 
+		mmb_net_pump();
 		if (yy < dl)
 		{
 			sy = yy * sl / dl;
@@ -372,6 +385,7 @@ static void chrome_tile(const char *name, int x, int y, int w, int h)
 			{
 				int sy = dy / scale;
 
+				mmb_net_pump();
 				if (sy >= im->h)
 					sy = im->h - 1;
 				for (dx = 0; dx < dw; dx++)
@@ -591,6 +605,7 @@ int hub_chrome_title(const char *text, int x, int y, int row)
 			idx = font_index(' ');
 		if (idx < 0)
 			continue;
+		mmb_net_pump();
 		adv = font_advance(im, idx, cw, ch, row);
 		chrome_stretch(im, idx * cw, row * ch, cw, ch, pen, y,
 			       cw * im->scale, ch * im->scale);
@@ -655,6 +670,7 @@ static void chrome_stretch_tint(chrome_img *im, int sx0, int sy0, int sw, int sh
 	{
 		int sy = sy0 + (int)((long)y * sh / dh);
 
+		mmb_net_pump();
 		if (sy < 0)
 			sy = 0;
 		if (sy >= im->h)
@@ -750,6 +766,7 @@ int hub_chrome_ui(const char *text, int x, int y, unsigned rgb, int zoom)
 	{
 		int idx = ui_index(*s);
 
+		mmb_net_pump();
 		if (idx < 0)
 			idx = ui_index(' ');
 		if (idx < 0)
