@@ -48,6 +48,7 @@ static int link_exists(const char *path)
 }
 
 static int iface_ipv4(const char *iface, char *buf, size_t cap);
+static int iface_ipv4_b(const char *iface, char *buf, size_t cap, unsigned budget);
 
 /* Interface discovery reads sysfs. MMB_NET_SYSFS_NET overrides the directory
  * so tests can present a controlled set of interfaces (and add one later). */
@@ -198,8 +199,10 @@ static unsigned cmd_budget_ms(unsigned fallback)
  * argv[0] so tests supply fakes. Stdin is /dev/null and the child is its own
  * process group: a helper that waits on the keyboard, or on OpenRC, is killed
  * when `budget_ms` elapses instead of freezing the console. Returns the exit
- * status, or -1. */
-static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budget_ms)
+ * status, or -1. `timed_out`, when non-NULL, distinguishes a deadline kill
+ * from an ordinary nonzero exit. */
+static int run_capture_ex(const char *cmd, char *out, size_t outcap,
+			  unsigned budget_ms, int *timed_out)
 {
 	char full[512];
 	const char *dir = getenv("MMB_NET_CMD_DIR");
@@ -208,8 +211,10 @@ static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budge
 	long long deadline;
 	size_t used = 0;
 	int status = 0;
-	int timed_out = 0;
+	int did_timeout = 0;
 
+	if (timed_out)
+		*timed_out = 0;
 	if (out && outcap)
 		out[0] = 0;
 	budget_ms = cmd_budget_ms(budget_ms);
@@ -271,7 +276,7 @@ static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budge
 		}
 		if (pr == 0)
 		{
-			timed_out = 1;
+			did_timeout = 1;
 			break;
 		}
 		n = read(pipefd[0], chunk, sizeof chunk);
@@ -292,7 +297,7 @@ static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budge
 		break;
 	}
 	close(pipefd[0]);
-	if (!timed_out)
+	if (!did_timeout)
 	{
 		for (;;)
 		{
@@ -304,17 +309,19 @@ static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budge
 				return -1;
 			if (now_ms() > deadline)
 			{
-				timed_out = 1;
+				did_timeout = 1;
 				break;
 			}
 			usleep(10000);
 		}
 	}
-	if (timed_out)
+	if (did_timeout)
 	{
 		kill(-pid, SIGKILL);
 		kill(pid, SIGKILL);
 		waitpid(pid, &status, 0);
+		if (timed_out)
+			*timed_out = 1;
 		return -1;
 	}
 	if (!WIFEXITED(status))
@@ -322,8 +329,13 @@ static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budge
 	return WEXITSTATUS(status);
 }
 
+static int run_capture(const char *cmd, char *out, size_t outcap, unsigned budget_ms)
+{
+	return run_capture_ex(cmd, out, outcap, budget_ms, 0);
+}
+
 /* IPv4 address of `iface` from `ip -4 addr show dev <iface>`, or 0. */
-static int iface_ipv4(const char *iface, char *buf, size_t cap)
+static int iface_ipv4_b(const char *iface, char *buf, size_t cap, unsigned budget)
 {
 	char cmd[160], out[CMD_OUT];
 	const char *p;
@@ -333,7 +345,7 @@ static int iface_ipv4(const char *iface, char *buf, size_t cap)
 		return 0;
 	buf[0] = 0;
 	snprintf(cmd, sizeof cmd, "ip -4 addr show dev %s", iface);
-	if (run_capture(cmd, out, sizeof out, 3000) != 0)
+	if (run_capture(cmd, out, sizeof out, budget) != 0)
 		return 0;
 	p = strstr(out, "inet ");
 	if (!p)
@@ -342,6 +354,11 @@ static int iface_ipv4(const char *iface, char *buf, size_t cap)
 		buf[i++] = *p;
 	buf[i] = 0;
 	return buf[0] != 0;
+}
+
+static int iface_ipv4(const char *iface, char *buf, size_t cap)
+{
+	return iface_ipv4_b(iface, buf, cap, 800);
 }
 
 static void copy_bounded(char *dst, size_t cap, const char *src, size_t len)
@@ -354,22 +371,113 @@ static void copy_bounded(char *dst, size_t cap, const char *src, size_t len)
 	dst[len] = 0;
 }
 
-/* The SSID on an `iw`/`wpa_cli` line, or NULL. */
-static const char *line_ssid(const char *line)
+static void scan_add_ssid(char ssids[][64], int maxn, int *n, const char *ssid)
 {
-	const char *p = strstr(line, "SSID: ");
+	int i;
 
-	if (p)
-		return p + 6;
-	if (strchr(line, '\t') && strncmp(line, "bssid", 5) != 0 &&
-	    strncmp(line, "Selected", 8) != 0)
+	if (!ssid || !ssid[0] || *n >= maxn)
+		return;
+	if (strncmp(ssid, "\\x00", 4) == 0)
+		return;
+	for (i = 0; i < *n; i++)
+		if (strcmp(ssids[i], ssid) == 0)
+			return;
+	snprintf(ssids[*n], 64, "%s", ssid);
+	(*n)++;
+}
+
+/* `iw dev <if> scan` prints one BSS block per network; the SSID is a tab
+ * indented "SSID: ..." line and every other detail line is tab indented too.
+ * Only trimmed lines that start with SSID: are names. */
+static int parse_iw_scan(const char *out, char ssids[][64], int maxn)
+{
+	const char *line = out;
+	int n = 0;
+
+	while (*line)
 	{
-		const char *last = strrchr(line, '\t');
+		const char *end = strchr(line, '\n');
+		size_t len = end ? (size_t)(end - line) : strlen(line);
+		char buf[256];
+		const char *t;
 
-		if (last)
-			return last + 1;
+		copy_bounded(buf, sizeof buf, line, len);
+		if (buf[0] && buf[strlen(buf) - 1] == '\r')
+			buf[strlen(buf) - 1] = 0;
+		t = buf;
+		while (*t == ' ' || *t == '\t')
+			t++;
+		if (strncmp(t, "SSID:", 5) == 0)
+		{
+			const char *ssid = t + 5;
+
+			if (*ssid == ' ')
+				ssid++;
+			scan_add_ssid(ssids, maxn, &n, ssid);
+		}
+		if (!end)
+			break;
+		line = end + 1;
 	}
-	return 0;
+	return n;
+}
+
+/* `wpa_cli -i <if> scan_results` prints a header, then tab-separated rows with
+ * exactly five fields (the last is the SSID). Skip optional Selected
+ * interface lines until the header, then take field 5 only from well-formed
+ * rows. */
+static int parse_wpa_scan(const char *out, char ssids[][64], int maxn)
+{
+	const char *line = out;
+	int header = 0, n = 0;
+
+	while (*line)
+	{
+		const char *end = strchr(line, '\n');
+		size_t len = end ? (size_t)(end - line) : strlen(line);
+		char buf[256];
+
+		copy_bounded(buf, sizeof buf, line, len);
+		if (buf[0] && buf[strlen(buf) - 1] == '\r')
+			buf[strlen(buf) - 1] = 0;
+		if (!header)
+		{
+			const char *t = buf;
+
+			while (*t == ' ' || *t == '\t')
+				t++;
+			if (strncmp(t, "bssid", 5) == 0 &&
+			    strstr(t, "frequency"))
+				header = 1;
+		}
+		else
+		{
+			char *fields[8];
+			char *p = buf;
+			int nf = 1;
+
+			fields[0] = buf;
+			while (*p)
+			{
+				if (*p == '\t')
+				{
+					*p = 0;
+					if (nf < (int)(sizeof fields / sizeof fields[0]))
+						fields[nf] = p + 1;
+					nf++;
+					if (nf >= (int)(sizeof fields / sizeof fields[0]))
+						break;
+				}
+				p++;
+			}
+			if (nf == 5)
+				scan_add_ssid(ssids, maxn, &n, fields[4]);
+		}
+		if (!end)
+			break;
+		line = end + 1;
+	}
+	return n;
 }
 
 /* #1057: boot-time association. The ini can already hold an SSID when
@@ -379,18 +487,43 @@ static const char *line_ssid(const char *line)
  * an IPv4 address, and -1 while the attempt is still in flight.
  * mmb_wlan_radio_pending() reports that window so core's boot bring-up retries
  * instead of latching `net_boot` and giving up. The window is bounded so a
- * missing radio cannot spin forever. */
+ * missing radio cannot spin forever.
+ *
+ * #1558: every call also has a short wall-clock call budget and every helper
+ * has a sub-second timeout, so a saved network that is out of range cannot
+ * stall the poll loop for seconds at a time. Setup is resumable across calls,
+ * association is checked before DHCP, DHCP runs as a background child reaped
+ * with WNOHANG, and retries back off. */
 #define WLAN_BOOT_BUDGET_MS 60000u
 #define WLAN_ATTEMPT_MS 700u
+#define WLAN_HELPER_MS 700u
+#define WLAN_CALL_BUDGET_MS 900u
+#define WLAN_DHCP_MS 10000u
+
+enum {
+	WLAN_STEP_CONF = 0,
+	WLAN_STEP_MODPROBE,
+	WLAN_STEP_LINKUP,
+	WLAN_STEP_RFKILL,
+	WLAN_STEP_RECONF,
+	WLAN_STEP_RESTART,
+	WLAN_STEP_SUPPLICANT,
+	WLAN_STEP_DONE
+};
 
 static int s_wlan_window;       /* a start attempt window is open */
 static int s_wlan_conf;         /* wpa_supplicant.conf written this window */
 static int s_wlan_modprobe;     /* tried to load the radio module */
-static int s_wlan_kicked;       /* link up + association command issued */
+static int s_wlan_step = WLAN_STEP_CONF;
 static long long s_wlan_deadline;
 static long long s_wlan_next_try;
+static long long s_wlan_call_deadline;
+static unsigned s_wlan_attempt;
 static char s_wlan_ssid[128];
 static char s_wlan_psk[128];
+static pid_t s_wlan_dhcp_pid = -1;
+static long long s_wlan_dhcp_deadline;
+static int s_wlan_dhcp_exited;
 
 /* Shorten the retry window (tests). */
 static unsigned wlan_env_ms(const char *name, unsigned fallback)
@@ -420,8 +553,7 @@ int mmb_wlan_scan(char ssids[][64], int maxn)
 {
 	const char *iface = wlan_iface();
 	char cmd[160], out[CMD_OUT];
-	const char *line;
-	int rc, n = 0;
+	int rc, wpa_mode = 0;
 
 	if (!iface || maxn <= 0)
 		return 0;
@@ -429,47 +561,14 @@ int mmb_wlan_scan(char ssids[][64], int maxn)
 	rc = run_capture(cmd, out, sizeof out, 20000);
 	if (rc != 0)
 	{
+		wpa_mode = 1;
 		snprintf(cmd, sizeof cmd, "wpa_cli -i %s scan_results", iface);
 		rc = run_capture(cmd, out, sizeof out, 8000);
 	}
 	if (rc != 0)
 		return 0;
-
-	line = out;
-	while (*line)
-	{
-		const char *end = strchr(line, '\n');
-		size_t len = end ? (size_t)(end - line) : strlen(line);
-		char buf[256];
-
-		copy_bounded(buf, sizeof buf, line, len);
-		if (buf[0] && buf[strlen(buf) - 1] == '\r')
-			buf[strlen(buf) - 1] = 0;
-		{
-			const char *ssid = line_ssid(buf);
-
-			if (ssid && ssid[0] && n < maxn)
-			{
-				int i, dup = 0;
-
-				for (i = 0; i < n; i++)
-					if (strcmp(ssids[i], ssid) == 0)
-					{
-						dup = 1;
-						break;
-					}
-				if (!dup)
-				{
-					snprintf(ssids[n], 64, "%s", ssid);
-					n++;
-				}
-			}
-		}
-		if (!end)
-			break;
-		line = end + 1;
-	}
-	return n;
+	return wpa_mode ? parse_wpa_scan(out, ssids, maxn)
+			: parse_iw_scan(out, ssids, maxn);
 }
 
 /* Join a network: write the wpa_supplicant config and reload it. */
@@ -524,9 +623,7 @@ static void service_restart(const char *service)
 	run_capture(cmd, 0, 0, 8000);
 }
 
-/* Request a DHCP lease on `iface` (busybox udhcpc, as shipped on the ISO).
- * No -b: a backgrounded client would outlive this call and keep the console
- * waiting on its parent. */
+/* Request a DHCP lease on `iface` synchronously (wired bring-up). */
 static void dhcp_get(const char *iface)
 {
 	char cmd[200];
@@ -537,84 +634,346 @@ static void dhcp_get(const char *iface)
 	run_capture(cmd, 0, 0, 12000);
 }
 
+static pid_t spawn_bg(const char *cmd)
+{
+	char full[512];
+	const char *dir = getenv("MMB_NET_CMD_DIR");
+	pid_t pid;
+
+	if (dir && dir[0])
+		snprintf(full, sizeof full, "%s/%s", dir, cmd);
+	else
+		snprintf(full, sizeof full, "%s", cmd);
+	pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0)
+	{
+		int devnull, fd;
+
+		setpgid(0, 0);
+		devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0)
+		{
+			dup2(devnull, 0);
+			dup2(devnull, 1);
+			dup2(devnull, 2);
+			if (devnull > 2)
+				close(devnull);
+		}
+		for (fd = 3; fd < 256; fd++)
+			close(fd);
+		execl("/bin/sh", "sh", "-c", full, (char *)0);
+		_exit(127);
+	}
+	setpgid(pid, pid);
+	return pid;
+}
+
+static void dhcp_kill_bg(void)
+{
+	int status;
+
+	if (s_wlan_dhcp_pid <= 0)
+		return;
+	kill(-s_wlan_dhcp_pid, SIGKILL);
+	kill(s_wlan_dhcp_pid, SIGKILL);
+	waitpid(s_wlan_dhcp_pid, &status, 0);
+	s_wlan_dhcp_pid = -1;
+}
+
+static void dhcp_reap(void)
+{
+	int status;
+	pid_t w;
+
+	if (s_wlan_dhcp_pid <= 0)
+		return;
+	w = waitpid(s_wlan_dhcp_pid, &status, WNOHANG);
+	if (w == s_wlan_dhcp_pid)
+	{
+		s_wlan_dhcp_pid = -1;
+		s_wlan_dhcp_exited = 1;
+		return;
+	}
+	if (w < 0 && errno != EINTR)
+	{
+		s_wlan_dhcp_pid = -1;
+		s_wlan_dhcp_exited = 1;
+		return;
+	}
+	if (now_ms() > s_wlan_dhcp_deadline)
+	{
+		dhcp_kill_bg();
+		s_wlan_dhcp_exited = 1;
+	}
+}
+
+/* Start udhcpc in the background; later polls reap it with WNOHANG. */
+static void dhcp_start_bg(const char *iface)
+{
+	char cmd[200];
+
+	if (!iface)
+		return;
+	dhcp_reap();
+	if (s_wlan_dhcp_pid > 0)
+		return;
+	snprintf(cmd, sizeof cmd, "udhcpc -i %s -n -q -t 4 -T 2", iface);
+	s_wlan_dhcp_pid = spawn_bg(cmd);
+	s_wlan_dhcp_deadline = now_ms() +
+			       (long long)cmd_budget_ms(WLAN_DHCP_MS);
+	s_wlan_dhcp_exited = 0;
+}
+
+/* Time left in this mmb_wlan_start() call, capped by `want`. 0 means the call
+ * budget is used up and the caller must return and resume on a later poll. */
+static unsigned wlan_helper_budget(unsigned want)
+{
+	long long left = s_wlan_call_deadline - now_ms();
+
+	if (left <= 20)
+		return 0;
+	if ((long long)want > left)
+		return (unsigned)left;
+	return want;
+}
+
+static unsigned wlan_interval_ms(void)
+{
+	return wlan_env_ms("MMB_NET_WLAN_INTERVAL_MS", WLAN_ATTEMPT_MS);
+}
+
+/* 0.7 s -> 2 s -> 5 s -> 10 s, or the test override. */
+static unsigned wlan_backoff_ms(void)
+{
+	static const unsigned table[] = {
+		WLAN_ATTEMPT_MS, 2000u, 5000u, 10000u
+	};
+	const char *e = getenv("MMB_NET_WLAN_INTERVAL_MS");
+	unsigned v;
+
+	if (e && e[0])
+	{
+		v = (unsigned)atoi(e);
+		if (v)
+			return v;
+	}
+	if (s_wlan_attempt >= sizeof table / sizeof table[0])
+		return table[sizeof table / sizeof table[0] - 1];
+	return table[s_wlan_attempt];
+}
+
+static void wlan_schedule_retry(int backoff)
+{
+	s_wlan_next_try = now_ms() +
+			  (long long)(backoff ? wlan_backoff_ms()
+					      : wlan_interval_ms());
+	if (backoff && s_wlan_attempt < 1000u)
+		s_wlan_attempt++;
+}
+
 /* Open a fresh association window for `ssid`/`psk`. */
 static void wlan_begin_window(const char *ssid, const char *psk)
 {
+	dhcp_kill_bg();
 	snprintf(s_wlan_ssid, sizeof s_wlan_ssid, "%s", ssid);
 	snprintf(s_wlan_psk, sizeof s_wlan_psk, "%s", psk ? psk : "");
 	s_wlan_conf = 0;
 	s_wlan_modprobe = 0;
-	s_wlan_kicked = 0;
+	s_wlan_step = WLAN_STEP_CONF;
+	s_wlan_attempt = 0;
 	s_wlan_next_try = 0;
+	s_wlan_dhcp_exited = 0;
 	s_wlan_window = 1;
 	s_wlan_deadline = now_ms() +
 			  (long long)wlan_env_ms("MMB_NET_WLAN_BUDGET_MS",
 						 WLAN_BOOT_BUDGET_MS);
 }
 
-/* One bring-up attempt: make sure the interface is up, association has been
- * requested and DHCP has run. Returns 0 when an IPv4 address is present. */
-static int wlan_attempt(const char *ssid, const char *psk)
+/* Advance resumable interface/supplicant setup. Returns 0 when setup is done,
+ * 1 when the call budget ran out or a helper timed out and a later poll should
+ * resume. At most the remaining call budget is spent here. */
+static int wlan_setup_step(const char *ssid, const char *psk)
 {
-	const char *iface;
 	char cmd[320];
-	char ip[40];
+	int timed = 0, rc;
 
-	if (!s_wlan_conf)
+	while (s_wlan_step != WLAN_STEP_DONE)
 	{
-		if (write_wpa_conf(ssid, psk) != 0)
-			return -1;
-		s_wlan_conf = 1;
-	}
-	if (!wlan_iface() && !s_wlan_modprobe)
-	{
-		run_capture("modprobe iwlwifi", 0, 0, 8000);
-		s_wlan_modprobe = 1;
-	}
-	iface = wlan_iface();
-	if (!iface)
-		return -1;
-	if (!s_wlan_kicked)
-	{
-		snprintf(cmd, sizeof cmd, "ip link set %s up", iface);
-		run_capture(cmd, 0, 0, 3000);
-		run_capture("rfkill unblock wifi", 0, 0, 3000);
-		/* Reload the config the running supplicant already has open.
-		 * Restarting the OpenRC service waits on supervise-daemon, which
-		 * does not return when the driver or the stop is stuck. */
-		snprintf(cmd, sizeof cmd, "wpa_cli -i %s reconfigure", iface);
-		if (run_capture(cmd, 0, 0, 5000) != 0)
+		const char *iface = wlan_iface();
+		unsigned b;
+
+		switch (s_wlan_step)
 		{
-			snprintf(cmd, sizeof cmd,
-				 "rc-service wpa_supplicant restart");
-			if (run_capture(cmd, 0, 0, 8000) != 0)
+		case WLAN_STEP_CONF:
+			if (!s_wlan_conf)
 			{
-				snprintf(cmd, sizeof cmd,
-					 "wpa_supplicant -B -i %s -c %s",
-					 iface, wpa_conf_path());
-				if (run_capture(cmd, 0, 0, 8000) != 0)
-					return -1;
+				if (write_wpa_conf(ssid, psk) != 0)
+					return 1;
+				s_wlan_conf = 1;
 			}
+			s_wlan_step = (!iface && !s_wlan_modprobe)
+					      ? WLAN_STEP_MODPROBE
+					      : WLAN_STEP_LINKUP;
+			continue;
+		case WLAN_STEP_MODPROBE:
+			if (iface)
+			{
+				s_wlan_step = WLAN_STEP_LINKUP;
+				continue;
+			}
+			b = wlan_helper_budget(WLAN_HELPER_MS);
+			if (!b)
+				return 1;
+			run_capture_ex("modprobe iwlwifi", 0, 0, b, &timed);
+			s_wlan_modprobe = 1;
+			s_wlan_step = WLAN_STEP_LINKUP;
+			if (timed)
+			{
+				wlan_schedule_retry(1);
+				return 1;
+			}
+			continue;
+		case WLAN_STEP_LINKUP:
+			if (!iface)
+				return 1;
+			b = wlan_helper_budget(WLAN_HELPER_MS);
+			if (!b)
+				return 1;
+			snprintf(cmd, sizeof cmd, "ip link set %s up", iface);
+			run_capture_ex(cmd, 0, 0, b, &timed);
+			if (timed)
+			{
+				wlan_schedule_retry(1);
+				return 1;
+			}
+			s_wlan_step = WLAN_STEP_RFKILL;
+			continue;
+		case WLAN_STEP_RFKILL:
+			b = wlan_helper_budget(WLAN_HELPER_MS);
+			if (!b)
+				return 1;
+			run_capture_ex("rfkill unblock wifi", 0, 0, b, &timed);
+			if (timed)
+			{
+				wlan_schedule_retry(1);
+				return 1;
+			}
+			s_wlan_step = WLAN_STEP_RECONF;
+			continue;
+		case WLAN_STEP_RECONF:
+			if (!iface)
+				return 1;
+			b = wlan_helper_budget(WLAN_HELPER_MS);
+			if (!b)
+				return 1;
+			snprintf(cmd, sizeof cmd, "wpa_cli -i %s reconfigure",
+				 iface);
+			rc = run_capture_ex(cmd, 0, 0, b, &timed);
+			if (rc == 0)
+				s_wlan_step = WLAN_STEP_DONE;
+			else
+				s_wlan_step = WLAN_STEP_RESTART;
+			if (timed)
+			{
+				wlan_schedule_retry(1);
+				return 1;
+			}
+			continue;
+		case WLAN_STEP_RESTART:
+			b = wlan_helper_budget(WLAN_HELPER_MS);
+			if (!b)
+				return 1;
+			rc = run_capture_ex("rc-service wpa_supplicant restart",
+					    0, 0, b, &timed);
+			if (rc == 0)
+				s_wlan_step = WLAN_STEP_DONE;
+			else
+				s_wlan_step = WLAN_STEP_SUPPLICANT;
+			if (timed)
+			{
+				wlan_schedule_retry(1);
+				return 1;
+			}
+			continue;
+		case WLAN_STEP_SUPPLICANT:
+			if (!iface)
+				return 1;
+			b = wlan_helper_budget(WLAN_HELPER_MS);
+			if (!b)
+				return 1;
+			snprintf(cmd, sizeof cmd,
+				 "wpa_supplicant -B -i %s -c %s",
+				 iface, wpa_conf_path());
+			rc = run_capture_ex(cmd, 0, 0, b, &timed);
+			if (rc == 0)
+			{
+				s_wlan_step = WLAN_STEP_DONE;
+				continue;
+			}
+			s_wlan_step = WLAN_STEP_LINKUP;
+			wlan_schedule_retry(1);
+			return 1;
+		default:
+			s_wlan_step = WLAN_STEP_DONE;
+			break;
 		}
-		s_wlan_kicked = 1;
 	}
-	/* Association is asynchronous; the lease only lands once it does. Returning
-	 * early here would latch the boot bring-up before DHCP ever ran. */
-	if (iface_ipv4(iface, ip, sizeof ip))
+	return 0;
+}
+
+/* Is the link associated? wpa_cli status first, then iw link as a fallback.
+ * `blocked` is set when a probe hit its timeout, so the caller backs off
+ * instead of hammering the next helper. */
+static int wlan_probe_associated(const char *iface, int *blocked)
+{
+	char cmd[160], out[CMD_OUT];
+	unsigned b;
+	int rc, timed = 0;
+
+	*blocked = 0;
+	b = wlan_helper_budget(WLAN_HELPER_MS);
+	if (!b)
+	{
+		*blocked = 1;
 		return 0;
-	dhcp_get(iface);
-	return iface_ipv4(iface, ip, sizeof ip) ? 0 : -1;
+	}
+	snprintf(cmd, sizeof cmd, "wpa_cli -i %s status", iface);
+	rc = run_capture_ex(cmd, out, sizeof out, b, &timed);
+	if (!timed && rc == 0)
+	{
+		if (strstr(out, "wpa_state=COMPLETED"))
+			return 1;
+		if (strstr(out, "wpa_state="))
+			return 0;
+	}
+	b = wlan_helper_budget(WLAN_HELPER_MS);
+	if (!b)
+	{
+		*blocked = 1;
+		return 0;
+	}
+	snprintf(cmd, sizeof cmd, "iw dev %s link", iface);
+	rc = run_capture_ex(cmd, out, sizeof out, b, &timed);
+	if (rc == 0 && strstr(out, "Connected to"))
+		return 1;
+	if (timed)
+		*blocked = 1;
+	return 0;
 }
 
 int mmb_wlan_start(const char *ssid, const char *psk)
 {
 	long long now;
-	unsigned interval;
-	int rc;
+	char ip[40];
+	const char *iface;
+	int blocked, associated;
 
 	if (!ssid || !ssid[0])
 	{
 		s_wlan_window = 0;
+		dhcp_kill_bg();
 		return -1;
 	}
 	if (!s_wlan_window || strcmp(ssid, s_wlan_ssid) != 0 ||
@@ -623,21 +982,59 @@ int mmb_wlan_start(const char *ssid, const char *psk)
 	now = now_ms();
 	if (now >= s_wlan_deadline)
 		return -1;
-	interval = wlan_env_ms("MMB_NET_WLAN_INTERVAL_MS", WLAN_ATTEMPT_MS);
 	if (now < s_wlan_next_try)
 		return -1;
-	rc = wlan_attempt(ssid, psk);
-	/* Pace on completion, not on entry: a helper that blocks for seconds must
-	 * not make the next poll immediately re-run it. */
-	s_wlan_next_try = now_ms() + (long long)interval;
-	if (rc == 0)
-		s_wlan_window = 0;
-	return rc;
+	s_wlan_call_deadline = now_ms() + (long long)WLAN_CALL_BUDGET_MS;
+	dhcp_reap();
+	if (s_wlan_step != WLAN_STEP_DONE)
+	{
+		if (wlan_setup_step(ssid, psk) != 0)
+			return -1;
+	}
+	iface = wlan_iface();
+	{
+		unsigned b = wlan_helper_budget(WLAN_HELPER_MS);
+
+		if (iface && b && iface_ipv4_b(iface, ip, sizeof ip, b))
+		{
+			s_wlan_window = 0;
+			return 0;
+		}
+		if (iface && !b)
+			return -1;
+	}
+	/* Wait for the background DHCP client instead of running it inline. */
+	if (s_wlan_dhcp_pid > 0)
+	{
+		wlan_schedule_retry(0);
+		return -1;
+	}
+	if (s_wlan_dhcp_exited)
+	{
+		s_wlan_dhcp_exited = 0;
+		wlan_schedule_retry(1);
+		return -1;
+	}
+	if (!iface)
+	{
+		wlan_schedule_retry(1);
+		return -1;
+	}
+	associated = wlan_probe_associated(iface, &blocked);
+	if (blocked || !associated)
+	{
+		wlan_schedule_retry(1);
+		return -1;
+	}
+	/* Only ask for a lease once association completed. */
+	dhcp_start_bg(iface);
+	wlan_schedule_retry(0);
+	return -1;
 }
 
 int mmb_wlan_connect(const char *ssid, const char *psk)
 {
-	unsigned waited = 0;
+	long long start, deadline;
 	unsigned budget;
 
 	if (!ssid || !ssid[0])
@@ -648,14 +1045,17 @@ int mmb_wlan_connect(const char *ssid, const char *psk)
 	budget = wlan_env_ms("MMB_NET_WLAN_BUDGET_MS", WLAN_BOOT_BUDGET_MS);
 	if (budget > 20000u)
 		budget = 20000u;
-	while (waited < budget)
+	start = now_ms();
+	deadline = start + (long long)budget;
+	while (now_ms() < deadline)
 	{
 		if (mmb_wlan_start(ssid, psk) == 0)
 			return 0;
 		if (!mmb_wlan_radio_pending())
 			return -1;
-		usleep(100000);
-		waited += 100;
+		/* Keep the console alive while waiting for association/DHCP. */
+		mmb_poll();
+		usleep(10000);
 	}
 	return mmb_wlan_start(ssid, psk) == 0 ? 0 : -1;
 }
@@ -692,7 +1092,10 @@ int mmb_wlan_ipconfig(char *buf, int bufsize)
 	return 0;
 }
 
-void mmb_wlan_poll(void) {}
+void mmb_wlan_poll(void)
+{
+	dhcp_reap();
+}
 void mmb_wlan_apply_country(void) {}
 
 int mmb_eth_available(void)
@@ -801,9 +1204,11 @@ int mmb_net_available(void)
 
 	if (have && ttl && now - checked < (long long)ttl)
 		return cached;
-	/* A wired lease is the common case; only probe Wi-Fi when it is absent. */
+	/* A wired lease is the common case; only probe Wi-Fi when it is absent.
+	 * Start the TTL after the probes finish, not before: on a slow helper the
+	 * cache would otherwise already be stale when the call returns. */
 	cached = mmb_eth_status() || mmb_wlan_status();
-	checked = now;
+	checked = now_ms();
 	have = 1;
 	return cached;
 }

@@ -475,3 +475,261 @@ def test_net_linux_switches_to_newly_leased_wired_nic(tmp_path):
         timeout=8,
     )
     assert "all checks passed" in out.stdout
+
+# Real `iw dev wlan0 scan` shape: detail lines are tab-indented too, so only
+# trimmed "SSID:" lines are names. Includes a hidden SSID, a duplicate and an
+# empty SSID (#1559).
+IW_REAL = """\
+cat <<'EOF'
+BSS 00:11:22:33:44:55(on wlan0)
+\tlast seen: 1234.567s [boottime]
+\tTSF: 987654321 usec (0d, 00:16:27)
+\tfreq: 2437
+\tbeacon interval: 100 TUs
+\tcapability: ESS Privacy ShortSlotTime (0x0411)
+\tsignal: -42.00 dBm
+\tSSID: HomeNet
+\tSupported rates: 1.0* 2.0* 5.5* 11.0* 6.0 9.0 12.0 18.0
+\tDS Parameter set: channel 6
+\tRSN:\t * Version: 1
+\t\t * Group cipher: CCMP
+\tHT capabilities:
+\t\tCapabilities: 0x6e1
+BSS 00:11:22:33:44:66(on wlan0)
+\tfreq: 2412
+\tSSID: Cafe Guest
+\tcapability: ESS Privacy ShortSlotTime (0x0411)
+BSS 00:11:22:33:44:77(on wlan0)
+\tfreq: 2412
+\tSSID: \\x00\\x00\\x00\\x00
+BSS 00:11:22:33:44:88(on wlan0)
+\tfreq: 2462
+\tSSID: HomeNet
+BSS 00:11:22:33:44:99(on wlan0)
+\tfreq: 2462
+\tSSID:
+EOF
+"""
+
+# Real `wpa_cli -i wlan0 scan_results` shape: Selected line, header, tab rows
+# with the SSID as field 5, plus malformed/empty rows that must be ignored.
+WPA_REAL = """\
+cat <<'EOF'
+Selected interface 'wlan0'
+bssid / frequency / signal level / flags / ssid
+aa:bb:cc:dd:ee:01\t2462\t-35\t[WPA2-PSK-CCMP][ESS]\tHomeNet
+aa:bb:cc:dd:ee:02\t2412\t-46\t[WPA2-PSK-CCMP][ESS]\tCafe Guest
+aa:bb:cc:dd:ee:03\t2412\t-70\t[ESS]\t
+aa:bb:cc:dd:ee:01\t2462\t-35\t[WPA2-PSK-CCMP][ESS]\tHomeNet
+aa:bb:cc:dd:ee:04\t2412\t-50\t[ESS]\textra\tNoise
+EOF
+"""
+
+
+def _scan_dir(tmp_path, name, iw_body, wpa_body):
+    d = os.path.join(str(tmp_path), name)
+    os.makedirs(d, exist_ok=True)
+    _write_exe(os.path.join(d, "iw"), iw_body)
+    _write_exe(os.path.join(d, "wpa_cli"), wpa_body)
+    _write_exe(os.path.join(d, "ip"), IP_NONE)
+    _write_exe(os.path.join(d, "rc-service"), "exit 0\n")
+    _write_exe(os.path.join(d, "udhcpc"), "exit 0\n")
+    return d
+
+
+def test_net_linux_iw_scan_captured_output_only_ssids(tmp_path):
+    """#1559: iw scan header/detail lines are not SSIDs."""
+    exe = _build(tmp_path)
+    cmd_dir = _scan_dir(tmp_path, "fake_iw_real", IW_REAL, WPA_OK)
+    out = subprocess.run(
+        [exe, "iw_real"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_env(cmd_dir),
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
+
+
+def test_net_linux_wpa_cli_captured_output_only_ssids(tmp_path):
+    """#1559: wpa_cli fallback needs the header and exactly five fields."""
+    exe = _build(tmp_path)
+    cmd_dir = _scan_dir(tmp_path, "fake_wpa_real", IW_FAIL, WPA_REAL)
+    out = subprocess.run(
+        [exe, "wpa_real"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_env(cmd_dir),
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
+
+
+def _reconnect_dir(tmp_path, name, wpa_body, ip_body, udhcpc_body):
+    d = os.path.join(str(tmp_path), name)
+    os.makedirs(d, exist_ok=True)
+    _write_exe(os.path.join(d, "iw"), IW_FAIL)
+    _write_exe(os.path.join(d, "wpa_cli"), wpa_body)
+    _write_exe(os.path.join(d, "ip"), ip_body)
+    _write_exe(os.path.join(d, "rc-service"), "exit 0\n")
+    _write_exe(os.path.join(d, "rfkill"), "exit 0\n")
+    _write_exe(os.path.join(d, "wpa_supplicant"), "exit 0\n")
+    _write_exe(os.path.join(d, "udhcpc"), udhcpc_body)
+    return d
+
+
+def test_net_linux_reconnect_pending_does_not_block_poll_loop(tmp_path):
+    """#1558: sleeping helpers must not stall the main thread for seconds."""
+    exe = _build(tmp_path)
+    cmd_dir = _reconnect_dir(
+        tmp_path,
+        "fake_reconnect_slow",
+        "sleep 5\n",
+        IP_NONE,
+        'touch "$MMB_NET_DHCP_MARK"\nsleep 5\n',
+    )
+    mark = os.path.join(str(tmp_path), "dhcp-mark")
+    env = _env(cmd_dir, os.path.join(str(tmp_path), "wpa.conf"))
+    env["MMB_NET_WLAN_INTERVAL_MS"] = "50"
+    env["MMB_NET_WLAN_BUDGET_MS"] = "4000"
+    env["MMB_NET_DHCP_MARK"] = mark
+    out = subprocess.run(
+        [exe, "reconnect_slow"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
+
+
+def test_net_linux_reconnect_reachable_still_connects(tmp_path):
+    """#1558: association + background DHCP still finish within budget."""
+    exe = _build(tmp_path)
+    wpa_status = """\
+case " $* " in
+  *" status "*) echo "wpa_state=COMPLETED" ;;
+  *) exit 0 ;;
+esac
+"""
+    cmd_dir = _reconnect_dir(
+        tmp_path,
+        "fake_reconnect_reachable",
+        wpa_status,
+        IP_BOOT,
+        'touch "$MMB_NET_WLAN_READY"\nexit 0\n',
+    )
+    marker = os.path.join(str(tmp_path), "wlan-ready")
+    env = _env(cmd_dir, os.path.join(str(tmp_path), "wpa.conf"))
+    env["MMB_NET_WLAN_INTERVAL_MS"] = "50"
+    env["MMB_NET_WLAN_BUDGET_MS"] = "5000"
+    env["MMB_NET_WLAN_READY"] = marker
+    out = subprocess.run(
+        [exe, "reconnect_reachable"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
+
+
+def test_net_linux_does_not_run_dhcp_before_association(tmp_path):
+    """#1558: udhcpc is not started while wpa_state is not COMPLETED."""
+    exe = _build(tmp_path)
+    wpa_status = """\
+case " $* " in
+  *" status "*) echo "wpa_state=DISCONNECTED" ;;
+  *) exit 0 ;;
+esac
+"""
+    cmd_dir = _reconnect_dir(
+        tmp_path,
+        "fake_assoc_gate",
+        wpa_status,
+        IP_NONE,
+        'touch "$MMB_NET_DHCP_MARK"\nexit 0\n',
+    )
+    mark = os.path.join(str(tmp_path), "dhcp-mark")
+    env = _env(cmd_dir, os.path.join(str(tmp_path), "wpa.conf"))
+    env["MMB_NET_WLAN_INTERVAL_MS"] = "20"
+    env["MMB_NET_WLAN_BUDGET_MS"] = "2000"
+    env["MMB_NET_DHCP_MARK"] = mark
+    out = subprocess.run(
+        [exe, "assoc_gate"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
+
+
+def test_net_linux_dhcp_runs_in_background(tmp_path):
+    """#1558: a slow udhcpc does not block the bring-up call."""
+    exe = _build(tmp_path)
+    wpa_status = """\
+case " $* " in
+  *" status "*) echo "wpa_state=COMPLETED" ;;
+  *) exit 0 ;;
+esac
+"""
+    cmd_dir = _reconnect_dir(
+        tmp_path,
+        "fake_dhcp_bg",
+        wpa_status,
+        IP_BOOT,
+        'touch "$MMB_NET_DHCP_STARTED"\nsleep 2\n',
+    )
+    started = os.path.join(str(tmp_path), "dhcp-started")
+    env = _env(cmd_dir, os.path.join(str(tmp_path), "wpa.conf"))
+    env["MMB_NET_WLAN_INTERVAL_MS"] = "50"
+    env["MMB_NET_WLAN_BUDGET_MS"] = "4000"
+    env["MMB_NET_WLAN_READY"] = os.path.join(str(tmp_path), "never")
+    env["MMB_NET_DHCP_STARTED"] = started
+    out = subprocess.run(
+        [exe, "dhcp_bg"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
+
+
+def test_net_linux_manual_connect_yields_while_waiting(tmp_path):
+    """#1558: mmb_wlan_connect yields through mmb_poll and respects budget."""
+    exe = _build(tmp_path)
+    wpa_status = """\
+case " $* " in
+  *" status "*) echo "wpa_state=DISCONNECTED" ;;
+  *) exit 0 ;;
+esac
+"""
+    cmd_dir = _reconnect_dir(
+        tmp_path,
+        "fake_connect_yields",
+        wpa_status,
+        IP_NONE,
+        'touch "$MMB_NET_DHCP_MARK"\nexit 0\n',
+    )
+    mark = os.path.join(str(tmp_path), "dhcp-mark")
+    env = _env(cmd_dir, os.path.join(str(tmp_path), "wpa.conf"))
+    env["MMB_NET_WLAN_INTERVAL_MS"] = "50"
+    env["MMB_NET_WLAN_BUDGET_MS"] = "1500"
+    env["MMB_NET_DHCP_MARK"] = mark
+    out = subprocess.run(
+        [exe, "connect_yields"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=8,
+    )
+    assert "all checks passed" in out.stdout
