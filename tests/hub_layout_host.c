@@ -48,12 +48,13 @@ static void check_listing(hub_layout *L, int w, int h, int wide)
 	check(L->list.h == L->content.h, "list fills the content height");
 	if (wide)
 	{
-		check(L->preview.w > 0 && L->preview.h > 0, "wide preview exists");
-		check(!overlap(L->list, L->preview), "list/preview disjoint");
+		check(L->preview.w > 0 && L->preview.h > 0,
+		      "wide text side panel exists");
+		check(!overlap(L->list, L->preview), "list/side panel disjoint");
 		check(area(L->list) * 100 >= area(L->content) * 58,
 		      "list keeps ~60% of the content width");
 		check(L->preview.w >= L->content.w * 35 / 100,
-		      "preview keeps ~40% of the content width");
+		      "side panel keeps ~40% of the content width");
 	}
 	else
 	{

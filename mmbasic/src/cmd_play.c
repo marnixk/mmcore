@@ -2,6 +2,43 @@
 #include <math.h>
 #include <stdbool.h>
 
+#if defined(MMB_PLATFORM_POSIX)
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+/* Test hook: MMCORE_MIX_TRACE=path appends a real-time microsecond stamp on
+ * every mmb_play_mix() call so a test can check the mixer cadence inside a
+ * specific window (e.g. a HUB asset download). */
+static FILE *s_mix_trace;
+static int s_mix_trace_init;
+
+static void mix_trace_mark(void)
+{
+	struct timeval tv;
+
+	if (!s_mix_trace_init)
+	{
+		const char *path = getenv("MMCORE_MIX_TRACE");
+
+		s_mix_trace_init = 1;
+		if (path && *path)
+		{
+			s_mix_trace = fopen(path, "w");
+			if (s_mix_trace)
+				setvbuf(s_mix_trace, 0, _IOLBF, 0);
+		}
+	}
+	if (s_mix_trace)
+	{
+		gettimeofday(&tv, 0);
+		fprintf(s_mix_trace, "%lld\n",
+			(long long)tv.tv_sec * 1000000LL + tv.tv_usec);
+	}
+}
+#else
+#define mix_trace_mark() ((void)0)
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -1501,6 +1538,7 @@ void mmb_play_mix(void)
 	int music;
 	static int busy;
 
+	mix_trace_mark();
 	if (busy)
 		return;
 	music = g_audio.playing && !g_audio.paused;

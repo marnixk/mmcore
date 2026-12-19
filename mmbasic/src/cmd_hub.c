@@ -49,7 +49,12 @@
 #define HUB_LOAD_DELAY_MS 700
 #define HUB_LOAD_HOLD_MS 800
 #define HUB_FRAME_MS 45
-#define HUB_ASSET_MS 25
+#define HUB_ASSET_MS 150
+/* Do not start a background asset fetch right after a key or click: browsing
+ * keys should repaint immediately instead of waiting on a new download. */
+#define HUB_KEY_IDLE_MS 300
+/* Cap HUB image decodes so one huge picture cannot stall the screen. */
+#define HUB_IMG_MAX_PIXELS (1280UL * 720UL)
 /* Modal progress only repaints the bar and its two labels, but the transfer
  * can call back many times per second. Cap those partial repaints so the
  * download spends its time on the network, not on the display (#1547). */
@@ -121,7 +126,7 @@ typedef struct hub_ui {
 
 	int esc;
 	unsigned esc_at, esc_arg;
-	unsigned last_frame, last_asset, last_load;
+	unsigned last_frame, last_asset, last_load, last_key;
 	unsigned inst_redraw_at; /* last partial install-modal repaint */
 
 	int dirty;
@@ -1352,6 +1357,46 @@ static const char *hub_doc_body(const char *field, const char *fallback)
 	return fallback;
 }
 
+/* Keep audio and background yield callbacks serviced while an asset
+ * download or decode is in progress. Cancels if the HUB is no longer the
+ * visible console (for example a virtual-console switch). */
+static void hub_asset_pump(void *ctx)
+{
+	(void)ctx;
+	mmb_net_pump();
+}
+
+static int hub_asset_progress(unsigned done, unsigned total, void *ctx)
+{
+	(void)done;
+	(void)total;
+	(void)ctx;
+	mmb_net_pump();
+	if (!U.active || U.console != g_console ||
+	    U.console != mmb_console_visible())
+		return 1;
+	return 0;
+}
+
+/* Bound the blocking part of a PNG decode by rejecting pictures larger than
+ * the HUB ever needs to show. */
+static int hub_png_too_big(const unsigned char *buf, unsigned n)
+{
+	unsigned w, h;
+
+	if (!buf || n < 24)
+		return 0;
+	if (memcmp(buf, "\x89PNG\r\n\x1a\n", 8) != 0)
+		return 0;
+	w = ((unsigned)buf[16] << 24) | ((unsigned)buf[17] << 16) |
+	    ((unsigned)buf[18] << 8) | (unsigned)buf[19];
+	h = ((unsigned)buf[20] << 24) | ((unsigned)buf[21] << 16) |
+	    ((unsigned)buf[22] << 8) | (unsigned)buf[23];
+	if (!w || !h)
+		return 0;
+	return (unsigned long long)w * h > HUB_IMG_MAX_PIXELS;
+}
+
 static int hub_doc_try(const char *rel)
 {
 	hub_doc *d;
@@ -1372,7 +1417,8 @@ static int hub_doc_try(const char *rel)
 	text = G.plat->alloc(1);
 	if (text)
 		text[0] = 0;
-	if (hub_fetch(rel, &buf, &n, err, sizeof(err)) == 0 && buf && n)
+	if (hub_fetch_ex(rel, &buf, &n, err, sizeof(err),
+			 hub_asset_progress, 0) == 0 && buf && n)
 	{
 		keep = n > HUB_DOC_BYTES ? HUB_DOC_BYTES : n;
 		if (text)
@@ -1422,12 +1468,15 @@ static int hub_img_try(const char *rel)
 	e = hub_img_slot(rel);
 	if (!e)
 		return 0;
-	if (hub_fetch(rel, &buf, &n, err, sizeof(err)) == 0 && buf && n)
+	if (hub_fetch_ex(rel, &buf, &n, err, sizeof(err),
+			 hub_asset_progress, 0) == 0 && buf && n)
 	{
 		uint32_t *pix = 0;
 		int w = 0, h = 0;
 
-		if (mmb_png_decode_rgba(buf, n, &pix, &w, &h) == 0 && pix)
+		if (!hub_png_too_big(buf, n) &&
+		    mmb_png_decode_rgba_pump(buf, n, &pix, &w, &h,
+					     hub_asset_pump, 0) == 0 && pix)
 		{
 			e->pix = pix;
 			e->w = w;
@@ -1674,19 +1723,6 @@ static const char *hub_gallery_rel(hub_app *a, int index)
 		return 0;
 	if (a->shots[index] && a->shots[index][0])
 		return a->shots[index];
-	return 0;
-}
-
-static const char *hub_preview_rel(hub_app *a)
-{
-	if (!a)
-		return 0;
-	if (hub_has(a->hero))
-		return a->hero;
-	if (a->nshots > 0 && a->shots[0] && a->shots[0][0])
-		return a->shots[0];
-	if (hub_has(a->thumb))
-		return a->thumb;
 	return 0;
 }
 
@@ -2262,25 +2298,9 @@ static void hub_size_text(long size, char *out, int outsz)
 
 static int hub_row_h(int idx, int selected)
 {
-	int h = U.L.row_h;
-
-	if (selected && U.L.mode == HUB_LAYOUT_NARROW)
-	{
-		/* Title block, the framed picture and a bottom margin; the
-		 * same sums hub_draw_row uses to place the frame. */
-		int p = U.p < 1 ? 1 : U.p;
-		int iw = U.L.list.w - 6 * p - s_list_rpad - 10 * p;
-		int ih = iw * 9 / 16;
-
-		if (ih > U.L.list.h * 42 / 100)
-			ih = U.L.list.h * 42 / 100;
-		h = 2 * p + 2 * p + hub_ui_h(2) + hub_ui_h(1) + 10 * p + ih +
-		    8 * p;
-		if (h < U.L.row_h)
-			h = U.L.row_h;
-	}
 	(void)idx;
-	return h;
+	(void)selected;
+	return U.L.row_h;
 }
 
 static void hub_scroll_sel(void)
@@ -2342,7 +2362,6 @@ static void hub_draw_row(int i, int y, int h, int selected)
 	char title[96], summary[160], author[64], sz[32], badgebuf[64];
 	const char *badge;
 	unsigned bcol, bfill;
-	int narrow = U.L.mode == HUB_LAYOUT_NARROW;
 	int bw = 0, bh = 0, bx, by;
 	int meta_w = 0;
 
@@ -2363,16 +2382,14 @@ static void hub_draw_row(int i, int y, int h, int selected)
 	else
 		hub_hline(r.x + 4 * p, r.y + r.h - 1, r.w - 8 * p, 0x1A2036, 1);
 
-	icon.h = (narrow && selected ? U.L.row_h : r.h) - 4 * p;
+	icon.h = r.h - 4 * p;
 	if (icon.h < 12)
 		icon.h = 12;
-	if (icon.h > r.h - 4 * p)
-		icon.h = r.h - 4 * p;
 	icon.w = icon.h;
 	if (icon.w > r.w / 4)
 		icon.w = icon.h = r.w / 4;
 	icon.x = r.x + 3 * p;
-	icon.y = r.y + (narrow && selected ? 2 * p : (r.h - icon.h) / 2);
+	icon.y = r.y + (r.h - icon.h) / 2;
 	hub_app_icon(a, icon, greyed, 1);
 
 	hub_upper(hub_has(a->title) ? a->title : a->id, title, sizeof(title));
@@ -2406,7 +2423,7 @@ static void hub_draw_row(int i, int y, int h, int selected)
 		int block = hub_ui_h(2) +
 			    (summary[0] ? 2 * p + hub_ui_h(1) : 0);
 
-		ty = r.y + (narrow && selected ? 2 * p : (r.h - block) / 2);
+		ty = r.y + (r.h - block) / 2;
 	}
 	if (ty < r.y + p)
 		ty = r.y + p;
@@ -2415,46 +2432,8 @@ static void hub_draw_row(int i, int y, int h, int selected)
 		hub_ui_trunc(x, ty + hub_ui_h(2) + 2 * p, summary,
 			       greyed ? HUB_GREY : HUB_DIM, 1, lim - x);
 
-	if (selected && narrow)
-	{
-		int iw = r.w - 10 * p;
-		int ih = iw * 9 / 16;
-		hub_rect frame;
-		const char *rel = hub_preview_rel(a);
-		hub_img *im = hub_img_find(rel);
-
-		if (ih > U.L.list.h * 42 / 100)
-			ih = U.L.list.h * 42 / 100;
-		frame.x = x;
-		frame.y = ty + hub_ui_h(2) +
-			  (summary[0] ? hub_ui_h(1) + 4 * p : 0) + 6 * p;
-		frame.w = iw;
-		frame.h = ih;
-		if (frame.y + frame.h > r.y + r.h - 2 * p)
-			frame.h = r.y + r.h - 2 * p - frame.y;
-		{
-			/* As wide as a 16:9 picture at this height, under the
-			 * title column. */
-			int in = 2 * (hub_frame_inset() + p);
-			int fw = (frame.h - in) * 16 / 9 + in;
-
-			if (fw < frame.w && fw > 32 * p)
-				frame.w = fw;
-			if (frame.x + frame.w > r.x + r.w - 4 * p)
-				frame.w = r.x + r.w - 4 * p - frame.x;
-		}
-		if (frame.h > 16 * p)
-		{
-			hub_ornate_frame(frame, 0x0B0E20);
-			hub_picture_well(hub_inset(frame, hub_frame_inset()), im, 1);
-			hub_frame_chrome(frame);
-		}
-	}
-
 	bx = r.x + r.w - 4 * p - bw;
 	by = r.y + (r.h - bh) / 2;
-	if (narrow && selected)
-		by = r.y + 4 * p;
 	if (bw > 0)
 	{
 		if (hub_chrome_badge(badge, bx, by, bw, bh))
@@ -2529,17 +2508,19 @@ static void hub_partial_row(int i, int y, int h, int limit)
 	}
 }
 
-/* Wide listing preview: one ornate frame, the picture well at the top of
- * its clear area and the caption under it on the same left edge. Every line
- * is truncated to the clear width and the summary stops at the bottom. */
+/* Wide listing side panel: one ornate frame, text only at the same layout
+ * size. The app title, version/author, state and wrapped summary fill the
+ * clear area; list previews are no longer downloaded (#1561). */
 static void hub_draw_preview(hub_rect pr, hub_app *cur)
 {
 	int p = U.p < 1 ? 1 : U.p;
-	hub_rect clear, well;
+	hub_rect clear;
 	int lh = hub_ui_h(1);
 	int gw = hub_ui_w("M", 1);
-	int cap_min, ty, bottom;
-	char line[128], shown[96];
+	int ty, bottom;
+	char line[128], shown[96], badge[64];
+	const char *state;
+	unsigned bcol, bfill, scol;
 
 	if (lh < 8)
 		lh = 16;
@@ -2550,23 +2531,10 @@ static void hub_draw_preview(hub_rect pr, hub_app *cur)
 		return;
 	hub_ornate_frame(pr, 0x0B0E20);
 	clear = hub_inset(pr, hub_frame_inset());
-	/* Title, byline and two summary lines must fit under the picture. */
-	cap_min = 6 * p + hub_ui_h(2) + 4 * p + (lh + 3 * p) +
-		  (lh + 4 * p) * 2 + 3 * p;
-	well = clear;
-	well.h = (clear.w - 2 * p) * 9 / 16 + 2 * p;
-	if (well.h > clear.h - cap_min)
-	{
-		well.h = clear.h - cap_min;
-		if (well.h < 24 * p)
-			well.h = 24 * p;
-	}
-	hub_picture_well(well, cur ? hub_img_find(hub_preview_rel(cur)) : 0,
-			 cur != 0);
 	hub_frame_chrome(pr);
 	if (!cur)
 		return;
-	ty = well.y + well.h + 6 * p;
+	ty = clear.y + 4 * p;
 	bottom = clear.y + clear.h;
 	hub_upper(hub_has(cur->title) ? cur->title : cur->id, shown,
 		  sizeof(shown));
@@ -2592,6 +2560,27 @@ static void hub_draw_preview(hub_rect pr, hub_app *cur)
 	if (line[0] && ty + lh <= bottom)
 	{
 		hub_ui_trunc(clear.x, ty, line, 0xC890F0, 1, clear.w);
+		ty += lh + 3 * p;
+	}
+	state = hub_state_badge(cur, &bcol, &bfill, badge, sizeof(badge));
+	if (state && state[0] && ty + lh <= bottom)
+	{
+		switch (cur->state)
+		{
+		case HUB_INSTALLED:
+			scol = HUB_LIME;
+			break;
+		case HUB_UPDATE:
+			scol = HUB_ORANGE;
+			break;
+		case HUB_NEEDS_NEWER:
+			scol = HUB_RED;
+			break;
+		default:
+			scol = HUB_DIM;
+			break;
+		}
+		hub_ui_trunc(clear.x, ty, state, scol, 1, clear.w);
 		ty += lh + 3 * p;
 	}
 	if (hub_has(cur->summary))
@@ -4000,6 +3989,7 @@ static int hub_install_progress(unsigned done, unsigned total, void *ctx)
 	 * times, and repainting the whole dialog each time both starved the
 	 * download (#1547) and tore the screen on Pi (#1549). */
 	hub_install_pump();
+	mmb_net_pump();
 	if (total && U.inst_total != total)
 		U.inst_total = total;
 	U.inst_done = done;
@@ -4163,6 +4153,18 @@ static void hub_activate(void)
 
 /* ---- asset loading --------------------------------------------------- */
 
+/* Only fetch while the HUB is the focused, visible console and the user has
+ * not just pressed a key or clicked: browsing stays responsive. */
+static int hub_fetch_allowed(unsigned now)
+{
+	if (!U.active || U.console != g_console ||
+	    g_console != mmb_console_visible())
+		return 0;
+	if (U.last_key && (int)(now - U.last_key) < HUB_KEY_IDLE_MS)
+		return 0;
+	return 1;
+}
+
 static const char *hub_need_asset(void)
 {
 	hub_app *cur = hub_cur();
@@ -4192,13 +4194,9 @@ static const char *hub_need_asset(void)
 			return cur->changes;
 		return 0;
 	}
-	/* Listing: the selected preview first, then the visible icons. */
-	{
-		const char *rel = hub_preview_rel(cur);
-
-		if (rel && !hub_img_find(rel))
-			return rel;
-	}
+	if (U.state != HUB_ST_LIST)
+		return 0;
+	/* Listing: visible row icons only; previews stay on the detail screen. */
 	for (i = U.list_top; i < U.nids; i++)
 	{
 		hub_app *a = hub_get(U.ids[i]);
@@ -4214,6 +4212,31 @@ static const char *hub_need_asset(void)
 		if (++shown > 8)
 			break;
 	}
+	return 0;
+}
+
+/* One step of the initial icon preload: fetch the first uncached icon among
+ * the first six apps. Returns 1 when an attempt was made. */
+static int hub_icon_preload_step(void)
+{
+	int i;
+
+	for (i = 0; i < U.icon_total; i++)
+	{
+		hub_app *a = hub_get(i);
+
+		if (!a || !a->icon || !a->icon[0] || hub_img_find(a->icon))
+			continue;
+		hub_img_try(a->icon);
+		if (U.icon_stage > 0)
+			U.icon_stage--;
+		if (U.icon_stage == 0)
+			U.load_done = 1;
+		U.dirty = 1;
+		return 1;
+	}
+	if (U.icon_stage != 0)
+		U.icon_stage = 0;
 	return 0;
 }
 
@@ -4237,32 +4260,19 @@ static void hub_load_index_now(void)
 	}
 	U.offline = hub_is_offline();
 	hub_build_tabs();
-	{
-		int i;
-
-		U.tab = -1;
-		U.sel = 0;
-		U.list_top = 0;
-		hub_layout_now();
-		U.icon_total = hub_count() < 6 ? hub_count() : 6;
-		U.icon_stage = U.icon_total;
-		hub_frame();
-		for (i = 0; i < U.icon_total; i++)
-		{
-			hub_app *a = hub_get(i);
-
-			if (a && a->icon && a->icon[0])
-				hub_img_try(a->icon);
-			if (U.icon_stage > 0)
-				U.icon_stage--;
-			hub_frame();
-		}
-		hub_rebuild_ids();
-		hub_scroll_sel();
-	}
-	U.load_done = 1;
-	U.icon_stage = 0;
+	U.tab = -1;
+	U.sel = 0;
+	U.list_top = 0;
+	hub_layout_now();
+	U.icon_total = hub_count() < 6 ? hub_count() : 6;
+	U.icon_stage = U.icon_total;
 	U.last_load = mmb_now_ms();
+	hub_rebuild_ids();
+	hub_scroll_sel();
+	/* Icons are fetched one per poll tick with a small spacing budget, so
+	 * the loading screen and its audio stay responsive (#1560). The hold
+	 * window runs from the index arrival and overlaps that preload. */
+	U.load_done = U.icon_total == 0;
 	U.dirty = 1;
 	hub_frame();
 }
@@ -4637,6 +4647,7 @@ const char *mmb_hub_key(char c)
 {
 	if (!mmb_in_hub())
 		return "";
+	U.last_key = mmb_now_ms();
 	if (U.state == HUB_ST_INSTALL)
 	{
 		/* The transfer blocks the main loop, so there is no idle timer
@@ -4889,6 +4900,8 @@ void mmb_hub_poll(void)
 			hub_mouse_click(ms.x, ms.y);
 		if (ms.wheel)
 			hub_mouse_wheel(ms.wheel);
+		if (click || ms.wheel)
+			U.last_key = now;
 	}
 
 	if (U.state == HUB_ST_LOADING && !U.load_started &&
@@ -4896,15 +4909,26 @@ void mmb_hub_poll(void)
 		hub_load_index_now();
 	/* Resample the clock. `now` was taken before the index fetch, so
 	 * subtracting last_load from it underflows and skips the hold. */
+	now = mmb_now_ms();
+	if (U.state == HUB_ST_LOADING && U.load_started && !U.load_done &&
+	    !U.err && hub_fetch_allowed(now) &&
+	    now - U.last_asset >= HUB_ASSET_MS)
+	{
+		U.last_asset = now;
+		if (hub_icon_preload_step())
+			U.last_asset = mmb_now_ms();
+		else
+			U.load_done = 1;
+	}
 	if (U.state == HUB_ST_LOADING && U.load_done && !U.err &&
-	    mmb_now_ms() - U.last_load >= HUB_LOAD_HOLD_MS)
+	    now - U.last_load >= HUB_LOAD_HOLD_MS)
 	{
 		U.state = HUB_ST_LIST;
 		U.dirty = 1;
 	}
 
-	if (U.active && U.state != HUB_ST_LOADING && now - U.last_asset >=
-	    HUB_ASSET_MS)
+	if (U.active && U.state != HUB_ST_LOADING &&
+	    hub_fetch_allowed(now) && now - U.last_asset >= HUB_ASSET_MS)
 	{
 		const char *rel = hub_need_asset();
 
@@ -4918,6 +4942,7 @@ void mmb_hub_poll(void)
 			}
 			else if (hub_img_try(rel))
 				U.dirty = 1;
+			U.last_asset = mmb_now_ms();
 		}
 	}
 

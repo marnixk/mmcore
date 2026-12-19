@@ -930,6 +930,12 @@ static void hub_cache_evict(void)
 int hub_fetch(const char *relpath, unsigned char **buf, unsigned *n,
 	      char *err, int errsz)
 {
+	return hub_fetch_ex(relpath, buf, n, err, errsz, 0, 0);
+}
+
+int hub_fetch_ex(const char *relpath, unsigned char **buf, unsigned *n,
+		 char *err, int errsz, hub_progress_fn cb, void *ctx)
+{
 	hub_cache_entry *e, *prev;
 	char *url;
 	unsigned char *data = 0;
@@ -976,7 +982,7 @@ int hub_fetch(const char *relpath, unsigned char **buf, unsigned *n,
 		return -1;
 	}
 	rc = mmb_url_fetch_ex(url, 0, 0, &data, &dn, &token, &status, err, errsz,
-			      0, 0, 0);
+			      cb, ctx, 0);
 	G.plat->free(url);
 	if (rc <= 0)
 	{

@@ -7066,6 +7066,25 @@ static void mmb_poll_fast(void)
 	mmb_play_mix();
 }
 
+/* Service the audio mixer and cooperative background callbacks from long
+ * blocking network loops (HUB asset downloads, WEB waits, Circle TLS
+ * handshake). Rate-limited so tight receive spins do not call the mixer or
+ * every yield slot thousands of times a second. */
+void mmb_net_pump(void)
+{
+	static unsigned last_ms;
+	static int primed;
+	unsigned now = mmb_now_ms();
+
+	if (primed && (int)(now - last_ms) < 4)
+		return;
+	primed = 1;
+	last_ms = now;
+	mmb_play_mix();
+	if (mmb_yield_count() > 0)
+		mmb_yield_run(now);
+}
+
 /* The device/app poll stack. `gate_storage` is set by the PAUSE/VSYNC spin so
  * the drive walk runs at most once a second; the host-loop mmb_poll() keeps
  * probing on every call so an interactive hotplug notice is immediate. */

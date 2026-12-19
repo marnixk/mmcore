@@ -12,10 +12,12 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import threading
 import time
 import zipfile
+import zlib
 
 import pytest
 
@@ -36,6 +38,21 @@ TINY_PNG = bytes.fromhex(
     "020001e221bc330000000049454e44ae"
     "426082"
 )
+
+
+def solid_png(rgb=(255, 255, 0), size=32):
+    """A solid-colour RGB PNG for checking that a decoded image draws."""
+    raw = b"".join(b"\0" + bytes(rgb) * size for _ in range(size))
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2,
+                                       0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw)) +
+            chunk(b"IEND", b""))
 
 
 def make_app(name, title, version, main="PRINT \"APP RAN\"\n", minver="",
@@ -126,12 +143,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(self.path)
+        start = time.time()
         route = self.server.routes.get(self.path)
         if route is None:
             self._send(404, b"missing")
+            self.server.timings.append(
+                (self.path, int(start * 1e6), int(time.time() * 1e6)))
             return
+        pre = self.server.pre_delays.get(self.path, 0.0)
+        if pre > 0:
+            time.sleep(pre)
         code, body, ctype = route
         self._send(code, body, ctype, self.server.delays.get(self.path, 0.0))
+        self.server.timings.append(
+            (self.path, int(start * 1e6), int(time.time() * 1e6)))
 
     def log_message(self, *args):
         pass
@@ -141,12 +166,16 @@ class HubServer:
     def __init__(self, tmp_path):
         self.routes = {}
         self.delays = {}
+        self.pre_delays = {}
         self.requests = []
+        self.timings = []
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.srv.daemon_threads = True
         self.srv.routes = self.routes
         self.srv.delays = self.delays
+        self.srv.pre_delays = self.pre_delays
         self.srv.requests = self.requests
+        self.srv.timings = self.timings
         self.thread = threading.Thread(target=self.srv.serve_forever,
                                        daemon=True)
         self.thread.start()
@@ -169,6 +198,10 @@ class HubServer:
     def throttle(self, path, delay):
         """Pause `delay` seconds between 512-byte body chunks."""
         self.delays[path] = delay
+
+    def pre_delay(self, path, delay):
+        """Wait `delay` seconds after accepting the request, before replying."""
+        self.pre_delays[path] = delay
 
     def close(self):
         self.srv.shutdown()

@@ -65,6 +65,11 @@ int hub_filter(int cat_index, int *out, int max);
 int hub_fetch(const char *relpath, unsigned char **buf, unsigned *n,
 	      char *err, int errsz);
 
+/* Same fetch with an optional progress/cancel callback (the UI passes one so
+ * audio and background callbacks keep running during asset downloads). */
+int hub_fetch_ex(const char *relpath, unsigned char **buf, unsigned *n,
+		 char *err, int errsz, hub_progress_fn cb, void *ctx);
+
 /* Install or update app `i`. Verifies size and SHA-256 before writing, writes
  * `<target>.tmp` and renames it into place. Returns 0 on success. */
 int hub_install(int i, hub_progress_fn cb, void *ctx, char *err, int errsz);

@@ -16,8 +16,8 @@ import pytest
 
 from native_harness import NativeSession, Ppm, SDL_BIN, build_native, \
     sdl_backend_available
-from test_hub import APPS, BIN, TINY_PNG, HubServer, app_entry, index_doc, \
-    make_app, preinstall, run as hub_run, set_url
+from test_hub import APPS, BIN, HubServer, app_entry, index_doc, \
+    make_app, preinstall, run as hub_run, set_url, solid_png
 
 pytestmark = pytest.mark.skipif(
     shutil.which("cc") is None or shutil.which("make") is None,
@@ -75,16 +75,116 @@ def _wait_file(path, timeout=10.0):
     return False
 
 
-def test_listing_fetches_hero(native_mmcore, hub, tmp_path):
+def _yellow(ppm):
+    d = ppm.data
+    n = 0
+    for i in range(0, len(d), 3):
+        r, g, b = d[i], d[i + 1], d[i + 2]
+        if r > 200 and g > 200 and b < 90:
+            n += 1
+    return n
+
+
+@pytest.mark.parametrize("mode", ["9,16", "11,16"])
+def test_listing_skips_preview_and_shows_icon(native_mmcore, hub, tmp_path,
+                                              mode):
+    """#1561: the list is text-only on the side and never fetches previews;
+    row icons still load, and the detail screen keeps hero and shots."""
     entry = app_entry("jetpack", category="GAMES")
     entry["hero"] = "info/jetpack/HERO.PNG"
+    entry["thumb"] = "info/jetpack/thumb.png"
+    entry["shots"] = ["info/jetpack/shot1.png"]
     hub.add_index("/index.json", index_doc(apps=[entry]))
-    hub.routes["/info/jetpack/HERO.PNG"] = (200, TINY_PNG, "image/png")
-    s, _ = _session(tmp_path, hub, preinstalled=())
+    hub.routes["/info/jetpack/HERO.PNG"] = (
+        200, solid_png((255, 255, 0)), "image/png")
+    hub.routes["/info/jetpack/thumb.png"] = (
+        200, solid_png((255, 0, 255)), "image/png")
+    hub.routes["/info/jetpack/shot1.png"] = (
+        200, solid_png((0, 255, 255)), "image/png")
+    hub.routes["/info/jetpack/icon.png"] = (
+        200, solid_png((255, 255, 0)), "image/png")
+    s, _ = _session(tmp_path, hub, mode=mode, preinstalled=())
+    listing = s.snapshot("listing.ppm")
+    assert _yellow(listing) > 20, "list row icon did not render"
+    assert "/info/jetpack/HERO.PNG" not in hub.requests, hub.requests
+    assert "/info/jetpack/thumb.png" not in hub.requests, hub.requests
+    assert "/info/jetpack/shot1.png" not in hub.requests, hub.requests
+
+    s.key("enter")
+    s.wait_ms(900)
+    detail = s.snapshot("detail.ppm")
+    assert not _same(listing, detail)
+    assert "/info/jetpack/HERO.PNG" in hub.requests, hub.requests
+    assert "/info/jetpack/shot1.png" in hub.requests, hub.requests
     s.quit()
     out = s.run()
     assert "?SYNTAX" not in out, out
-    assert "/info/jetpack/HERO.PNG" in hub.requests, hub.requests
+
+
+def test_scrolling_cached_list_makes_no_requests(native_mmcore, hub, tmp_path):
+    """#1561: once icons are cached, moving through the list fetches nothing."""
+    s, _ = _session(tmp_path, hub)
+    s.snapshot("ready.ppm")
+    hub.requests.clear()
+    for key in ("down", "down", "up", "right", "left"):
+        s.key(key)
+        s.wait_ms(120)
+    s.snapshot("scrolled.ppm")
+    assert hub.requests == [], hub.requests
+    s.quit()
+    out = s.run()
+    assert "?SYNTAX" not in out, out
+
+
+def test_asset_download_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
+    """#1560: a slow asset download keeps audio mixing (Juke) serviced."""
+    entry = app_entry("jetpack", category="GAMES")
+    hub.add_index("/index.json", index_doc(apps=[entry]))
+    hub.routes["/info/jetpack/icon.png"] = (
+        200, solid_png((255, 255, 0)), "image/png")
+    hub.pre_delay("/info/jetpack/icon.png", 0.45)
+    root = os.path.join(str(tmp_path), "root")
+    os.makedirs(os.path.join(root, "C", "APPS"), exist_ok=True)
+    work = os.path.join(str(tmp_path), "work")
+    trace = os.path.join(str(tmp_path), "mix.trace")
+    s = NativeSession(work, env={
+        "MMB_DRIVE_ROOT": root,
+        "MMCORE_RELEASE_VERSION": "0.312.0",
+        "MMCORE_MIX_TRACE": trace,
+    })
+    s.feed('OPTION PATH "C:/APPS/"')
+    s.feed(set_url(hub.base))
+    s.feed("MODE 9,16")
+    s.feed("PLAY TONE 440, 880, 15000")
+    s.feed("HUB")
+    s.wait_ms(2600)
+    s.start()
+    listing = s.snapshot("slow-listing.ppm")
+    s.key("esc")
+    s.wait_ms(250)
+    s.quit()
+    out = s.wait(timeout=40)
+
+    assert "?SYNTAX" not in out and "?HUB" not in out, out
+    assert "/info/jetpack/icon.png" in hub.requests, hub.requests
+    assert _yellow(listing) > 20, "slow icon did not appear"
+
+    timing = [t for t in hub.timings
+              if t[0] == "/info/jetpack/icon.png"]
+    assert timing, hub.timings
+    _, start_us, end_us = timing[0]
+    assert end_us - start_us >= 300_000, timing
+    with open(trace) as fh:
+        stamps = [int(line) for line in fh if line.strip()]
+    inside = [t for t in stamps if start_us <= t <= end_us]
+    assert inside, "no mmb_play_mix calls while the asset downloaded"
+    before = [t for t in stamps if t < start_us]
+    after = [t for t in stamps if t > end_us]
+    window = ([before[-1]] if before else []) + inside + \
+             ([after[0]] if after else [])
+    max_gap_us = max(b - a for a, b in zip(window, window[1:]))
+    assert max_gap_us < 20000, (
+        "audio mix gap during asset download: %.1f ms" % (max_gap_us / 1000))
 
 
 def test_detail_loads_about_path(native_mmcore, hub, tmp_path):

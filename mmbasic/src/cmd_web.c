@@ -243,6 +243,14 @@ static void tr_close(void)
 	s_tr = TR_NONE;
 }
 
+/* Wait-loop tick: yield to the task scheduler and keep audio and background
+ * yield callbacks serviced while a transfer blocks in connect/send/recv. */
+static void web_pump(void)
+{
+	mmb_net_yield();
+	mmb_net_pump();
+}
+
 static void web_land(const char *msg, int code)
 {
 	tr_close();
@@ -315,7 +323,7 @@ static void web_open(const char *host, int port, int tls, unsigned tmo)
 		{
 			last = mmb_now_ms();
 			mmb_check_break();
-			mmb_net_yield();
+			web_pump();
 		}
 	}
 }
@@ -343,7 +351,7 @@ static void web_send_all(const void *d, unsigned n, unsigned tmo)
 		if (mmb_now_ms() - last > tmo)
 			web_fail("?WEB: send timeout");
 		mmb_check_break();
-		mmb_net_yield();
+		web_pump();
 	}
 }
 
@@ -366,7 +374,7 @@ static int web_recv_wait(void *buf, unsigned cap, unsigned tmo, int *closed)
 		if (mmb_now_ms() - start > tmo + 1000u)
 			return 0;
 		mmb_check_break();
-		mmb_net_yield();
+		web_pump();
 	}
 }
 
@@ -1966,7 +1974,7 @@ static void server_send_all(const void *d, unsigned n, unsigned tmo)
 		if (mmb_now_ms() - last > tmo)
 			mmb_error("?WEB: server send timeout");
 		mmb_check_break();
-		mmb_net_yield();
+		web_pump();
 	}
 }
 
@@ -2012,7 +2020,7 @@ static void cmd_server_read(void)
 			break;
 		}
 		mmb_check_break();
-		mmb_net_yield();
+		web_pump();
 	}
 	buf_store(buf, tmp, n > 0 ? (unsigned)n : 0);
 }

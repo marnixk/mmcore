@@ -48,6 +48,7 @@ extern "C" int mmb_net_tcp_open(const char *host, int port);
 extern "C" const char *mmb_net_tcp_errmsg(void);
 extern "C" void mmb_net_tcp_close(void);
 extern "C" void mmb_net_yield(void);
+extern "C" void mmb_net_pump(void);
 extern "C" unsigned mmb_now_ms(void);
 extern "C" CSocket *mmb_net_tcp_take_socket(void);
 
@@ -248,6 +249,7 @@ static void tls_reset(void)
 
 static void tls_pause(void)
 {
+	mmb_net_pump();
 	if (CScheduler::IsActive())
 		CScheduler::Get()->MsSleep(1);
 	else
