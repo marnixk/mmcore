@@ -48,6 +48,7 @@ static int s_dirty_n;
  * 60 Hz is 16667 us and not the old 16 ms / 17 ms pair. */
 static sdl_pace s_pace;
 static unsigned long long s_frame_period_us; /* cached, 0 until first use */
+static unsigned long s_present_count; /* actual SDL_RenderPresent calls */
 
 /* Whether the present path waits for the grid boundary before the scanout
  * copy (#1380). A software renderer and a KMS/DRM scanout copy straight into
@@ -551,6 +552,7 @@ int sdl_video_open(int w, int h)
 	s_pace.valid = 0;
 	s_pace.next_us = 0;
 	s_pace.period_us = sdl_video_frame_period_us();
+	s_present_count = 0;
 
 	if (!sdl_video_resize(w, h))
 		return 0;
@@ -566,6 +568,18 @@ int sdl_video_open(int w, int h)
 
 void sdl_video_close(void)
 {
+	const char *count_path = SDL_getenv("MMB_SDL_PRESENT_COUNT");
+
+	if (count_path && count_path[0])
+	{
+		FILE *f = fopen(count_path, "w");
+
+		if (f)
+		{
+			fprintf(f, "%lu\n", s_present_count);
+			fclose(f);
+		}
+	}
 	free_buffers();
 	if (s_tex)
 		SDL_DestroyTexture(s_tex);
@@ -787,6 +801,7 @@ static void flush_present(int align)
 		present_align_wait();
 		mmb_frame_prof_wait_end();
 	}
+	s_present_count++;
 	SDL_RenderPresent(s_ren);
 }
 
