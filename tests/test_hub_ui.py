@@ -190,9 +190,10 @@ def test_asset_download_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
 def test_hub_paint_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
     """#1571: opening and repainting HUB keeps audio mixing (Juke) serviced.
 
-    Display-grid pacing is disabled so the measured gap reflects HUB's paint
-    loops, not the SDL present wait. No scripted ``wait`` steps either: those
-    sleep between polls and would add their own idle gaps to the window.
+    The paint trace brackets each full HUB paint so the measured gap covers
+    the paint itself and not host-loop idling between frames. Display-grid
+    pacing is disabled so the window reflects HUB's paint loops, not the SDL
+    present wait.
     """
     entry = app_entry("jetpack", category="GAMES")
     entry["hero"] = "info/jetpack/HERO.PNG"
@@ -203,10 +204,12 @@ def test_hub_paint_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
     os.makedirs(os.path.join(root, "C", "APPS"), exist_ok=True)
     work = os.path.join(str(tmp_path), "work")
     trace = os.path.join(str(tmp_path), "mix.trace")
+    paint_trace = os.path.join(str(tmp_path), "paint.trace")
     s = NativeSession(work, env={
         "MMB_DRIVE_ROOT": root,
         "MMCORE_RELEASE_VERSION": "0.312.0",
         "MMCORE_MIX_TRACE": trace,
+        "MMCORE_HUB_PAINT_TRACE": paint_trace,
         "MMB_SDL_ALIGN_PRESENT": "0",
     })
     s.feed('OPTION PATH "C:/APPS/"')
@@ -216,7 +219,6 @@ def test_hub_paint_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
     tone = s.mark("tone.mark")
     s.start()
     NativeSession.wait_mark(tone)
-    t0 = int(time.time() * 1e6)
 
     s.feed("HUB")
     time.sleep(1.9)
@@ -224,7 +226,6 @@ def test_hub_paint_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
     time.sleep(0.7)
     s.key("esc")
     time.sleep(0.35)
-    t1 = int(time.time() * 1e6)
     s.quit()
     out = s.wait(timeout=40)
 
@@ -234,13 +235,24 @@ def test_hub_paint_keeps_mix_gap_short(native_mmcore, hub, tmp_path):
 
     with open(trace) as fh:
         stamps = [int(line) for line in fh if line.strip()]
-    inside = [t for t in stamps if t0 <= t <= t1]
-    assert inside, "no mmb_play_mix calls while HUB was opening"
-    before = [t for t in stamps if t < t0]
-    after = [t for t in stamps if t > t1]
-    window = ([before[-1]] if before else []) + inside + \
-             ([after[0]] if after else [])
-    max_gap_us = max(b - a for a, b in zip(window, window[1:]))
+    assert stamps, "no mmb_play_mix calls"
+    with open(paint_trace) as fh:
+        edges = [int(line) for line in fh if line.strip()]
+    assert len(edges) >= 6 and len(edges) % 2 == 0, edges
+    windows = list(zip(edges[0::2], edges[1::2]))
+    assert len(windows) >= 3, windows
+
+    max_gap_us = 0
+    for start_us, end_us in windows:
+        before = [t for t in stamps if t <= start_us]
+        if not before:
+            continue
+        seq = [before[-1]]
+        seq += [t for t in stamps if start_us < t < end_us]
+        seq.append(end_us)
+        gap = max(b - a for a, b in zip(seq, seq[1:]))
+        if gap > max_gap_us:
+            max_gap_us = gap
     assert max_gap_us < 20000, (
         "audio mix gap during HUB paint: %.1f ms" % (max_gap_us / 1000))
 

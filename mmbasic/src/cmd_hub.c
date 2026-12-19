@@ -23,6 +23,42 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(MMB_PLATFORM_POSIX)
+#include <stdlib.h>
+#include <sys/time.h>
+/* Test hook: MMCORE_HUB_PAINT_TRACE=path writes a real-time microsecond
+ * stamp at the start and end of each full HUB paint so a test can measure
+ * the mixer gap inside the paint itself, independent of host loop idling. */
+static FILE *s_paint_trace;
+static int s_paint_trace_init;
+
+static void paint_trace_mark(void)
+{
+	struct timeval tv;
+
+	if (!s_paint_trace_init)
+	{
+		const char *path = getenv("MMCORE_HUB_PAINT_TRACE");
+
+		s_paint_trace_init = 1;
+		if (path && *path)
+		{
+			s_paint_trace = fopen(path, "w");
+			if (s_paint_trace)
+				setvbuf(s_paint_trace, 0, _IOLBF, 0);
+		}
+	}
+	if (s_paint_trace)
+	{
+		gettimeofday(&tv, 0);
+		fprintf(s_paint_trace, "%lld\n",
+			(long long)tv.tv_sec * 1000000LL + tv.tv_usec);
+	}
+}
+#else
+#define paint_trace_mark() ((void)0)
+#endif
+
 #define HUB_BG        0x0A0E1Fu
 #define HUB_BG2       0x0D1228u
 #define HUB_PANEL     0x12162Bu
@@ -3970,7 +4006,9 @@ static void hub_frame(void)
 	}
 	else
 	{
+		paint_trace_mark();
 		hub_paint();
+		paint_trace_mark();
 		mmb_gfx_dirty_add(0, 0, U.w, U.h);
 	}
 	mmb_gfx_present();
