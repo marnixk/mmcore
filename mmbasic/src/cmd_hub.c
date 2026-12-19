@@ -135,6 +135,15 @@ typedef struct hub_ui {
 
 static hub_ui U;
 
+/* Keep the audio mixer and background callbacks serviced inside the long
+ * per-pixel HUB paint loops, so opening or repainting the UI never leaves a
+ * gap in mmb_play_mix() past the audio cushion (#1571). mmb_net_pump() is
+ * rate-limited internally, so calling it every row or glyph is cheap. */
+static void hub_paint_pump(void)
+{
+	mmb_net_pump();
+}
+
 /* Record a cancel request for the in-flight install/update transfer. While
  * hub_install() blocks in the HTTP client the modal must keep its state, so
  * this only raises a flag the progress callback observes; hub_start_install()
@@ -206,6 +215,7 @@ static void hub_text_n(int x, int y, const char *s, unsigned n, unsigned col,
 		unsigned char ch = (unsigned char)s[i];
 		int row, colbit;
 
+		hub_paint_pump();
 		if (ch == '\n' || ch == '\r')
 			continue;
 		for (row = 0; row < 16; row++)
@@ -260,6 +270,7 @@ static void hub_text_cell(int x, int y, const char *s, unsigned n,
 		unsigned char ch = (unsigned char)s[i];
 		int row, colbit;
 
+		hub_paint_pump();
 		if (ch == '\n' || ch == '\r')
 			continue;
 		for (row = 0; row < 16; row++)
@@ -389,6 +400,7 @@ static void hub_big_text(int x, int y, const char *s, unsigned col,
 		const unsigned char *g;
 		int gw, gh, rowb, gx, gy;
 
+		hub_paint_pump();
 		if (ch == '\n' || ch == '\r')
 			continue;
 		g = hub_tnr(scale, ch, &gw, &gh, &rowb);
@@ -563,6 +575,7 @@ static void hub_wrap_draw(int x, int y, const char *s, int cols, int lineh,
 			int avail = cols - cx;
 			int take = wl > avail ? avail : wl;
 
+			hub_paint_pump();
 			if (take <= 0)
 			{
 				line++;
@@ -846,6 +859,7 @@ static void hub_grad_text(int x, int y, const char *s, unsigned top,
 			int outline = scale >= 4 ? 3 : (scale >= 2 ? 2 : 1);
 			int bold = scale >= 2 ? (scale + 1) / 3 : 0;
 
+			hub_paint_pump();
 			if (ch == '\n' || ch == '\r')
 				continue;
 			for (row = 0; row < 16; row++)
@@ -913,9 +927,12 @@ static void hub_dither_bg(void)
 		step = 3;
 	mmb_gfx_fill_rect(0, 0, U.w, U.h, 0x07091A);
 	for (y = 0; y < U.h; y += step)
+	{
+		hub_paint_pump();
 		for (x = 0; x < U.w; x += step)
 			if ((((x + y) / step) & 3) == 0)
 				mmb_gfx_plot(x, y, 0x14182E);
+	}
 }
 
 static void hub_face(int x0, int y0, int x1, int y1, int x2, int y2,
@@ -1509,6 +1526,7 @@ static void hub_draw_image(uint32_t *pix, int iw, int ih, hub_rect r)
 	{
 		int sy = (int)((long)y * ih / dh);
 
+		hub_paint_pump();
 		for (int x = 0; x < dw; x++)
 		{
 			int sx = (int)((long)x * iw / dw);
@@ -1542,6 +1560,7 @@ static void hub_draw_image_fit(uint32_t *pix, int iw, int ih, hub_rect r)
 		{
 			int sy = y / n;
 
+			hub_paint_pump();
 			for (x = 0; x < dw; x++)
 			{
 				uint32_t c = pix[sy * iw + x / n];
@@ -1569,6 +1588,8 @@ static void hub_draw_image_fit(uint32_t *pix, int iw, int ih, hub_rect r)
 	{
 		int sy0 = (int)((long)y * ih / dh);
 		int sy1 = (int)((long)(y + 1) * ih / dh);
+
+		hub_paint_pump();
 
 		if (sy1 <= sy0)
 			sy1 = sy0 + 1;
@@ -1637,6 +1658,7 @@ static void hub_draw_image_cover(uint32_t *pix, int iw, int ih, hub_rect r)
 	{
 		int sy = sy0 + (int)((long)y * sh / r.h);
 
+		hub_paint_pump();
 		for (x = 0; x < r.w; x++)
 		{
 			int sx = sx0 + (int)((long)x * sw / r.w);
@@ -1671,6 +1693,7 @@ static void hub_app_icon(hub_app *a, hub_rect r, int greyed, int framed)
 		{
 			int sy = yy / s;
 
+			hub_paint_pump();
 			for (xx = 0; xx < dw; xx++)
 			{
 				uint32_t c = im->pix[sy * im->w + xx / s];
@@ -1703,8 +1726,11 @@ static void hub_app_icon(hub_app *a, hub_rect r, int greyed, int framed)
 		int x, y;
 
 		for (y = r.y; y < r.y + r.h; y += 2)
+		{
+			hub_paint_pump();
 			for (x = r.x + (y & 1); x < r.x + r.w; x += 2)
 				mmb_gfx_plot(x, y, 0x12162A);
+		}
 	}
 }
 
@@ -2249,6 +2275,8 @@ static int hub_chip(int x, int y, const char *text, unsigned col,
 	if (rad * 2 >= h)
 		rad = h / 2;
 	for (yy = 0; yy < h; yy++)
+	{
+		hub_paint_pump();
 		for (xx = 0; xx < w; xx++)
 		{
 			int cx = xx < rad ? rad : (xx >= w - rad ? w - 1 - rad : xx);
@@ -2273,6 +2301,7 @@ static int hub_chip(int x, int y, const char *text, unsigned col,
 			}
 			mmb_gfx_plot(x + xx, y + yy, edge ? col : fill);
 		}
+	}
 	hub_label(x + 5 * p, y + (h - hub_ui_h(1)) / 2, text, col, 1);
 	return w;
 }
@@ -2481,12 +2510,18 @@ static void hub_partial_row(int i, int y, int h, int limit)
 	if (sh > 0 && !keep)
 		return;
 	for (yy = 0; yy < sh; yy++)
+	{
+		hub_paint_pump();
 		for (xx = 0; xx < w; xx++)
 			keep[yy * w + xx] = mmb_gfx_get(x0 + xx, limit + yy);
+	}
 	hub_draw_row(i, y, h, 0);
 	for (yy = 0; yy < sh; yy++)
+	{
+		hub_paint_pump();
 		for (xx = 0; xx < w; xx++)
 			mmb_gfx_plot(x0 + xx, limit + yy, keep[yy * w + xx]);
+	}
 	if (keep)
 		G.plat->free(keep);
 	for (yy = y; yy < limit; yy++)
@@ -2494,6 +2529,7 @@ static void hub_partial_row(int i, int y, int h, int limit)
 		/* 25% at the top of the strip to 90% at the cut. */
 		unsigned a = 64u + (unsigned)((yy - y) * 166 / (limit - y));
 
+		hub_paint_pump();
 		for (xx = 0; xx < w; xx++)
 		{
 			unsigned c = mmb_gfx_get(x0 + xx, yy);
@@ -3857,7 +3893,10 @@ static void hub_dim_backdrop(void)
 	int y;
 
 	for (y = 0; y < U.h; y += 2 * p)
+	{
+		hub_paint_pump();
 		mmb_gfx_fill_rect(0, y, U.w, p, 0x04050A);
+	}
 }
 
 static void hub_paint(void)
