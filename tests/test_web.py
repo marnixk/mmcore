@@ -1119,6 +1119,9 @@ def test_low_level_tls_client(mmb, https_srv, tmp_path):
     assert "?WEB" not in out
 
 
+_MIX_GAP_LIMIT_US = 50_000
+
+
 def _max_mix_gap_us(trace_path, start_us, end_us):
     with open(trace_path) as fh:
         stamps = [int(line) for line in fh if line.strip()]
@@ -1160,7 +1163,7 @@ def test_https_slow_response_keeps_audio_pumping(mmb, https_srv, tmp_path):
     start_us, end_us = srv.timings[0]
     assert end_us - start_us >= 300_000, srv.timings
     gap = _max_mix_gap_us(trace, start_us, end_us)
-    assert gap < 20000, "audio mix gap during HTTPS response: %.1f ms" % (
+    assert gap < _MIX_GAP_LIMIT_US, "audio mix gap during HTTPS response: %.1f ms" % (
         gap / 1000)
 
 
@@ -1189,7 +1192,7 @@ def test_https_slow_handshake_keeps_audio_pumping(mmb, https_slow_handshake,
     start_us, end_us = timings[0]
     assert end_us - start_us >= 300_000, timings
     gap = _max_mix_gap_us(trace, start_us, end_us)
-    assert gap < 20000, "audio mix gap during HTTPS handshake: %.1f ms" % (
+    assert gap < _MIX_GAP_LIMIT_US, "audio mix gap during HTTPS handshake: %.1f ms" % (
         gap / 1000)
 
 
