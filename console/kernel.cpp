@@ -911,6 +911,8 @@ int CKernel::ReadLine (char **out, int hide)
 			if (nKbd > 0)
 				nBytes += nKbd;
 		}
+		if (nBytes > 0)
+			mmb_activity_touch ();
 		if (TakeBreak ())
 		{
 			free (buf);
