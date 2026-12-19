@@ -2119,52 +2119,59 @@ def test_tui_glyph_marks_one_cell_not_per_pixel(tmp_path):
 def test_graphics_present_is_not_per_line(mmb_linux, tmp_path):
     """#1080: drawing to the visible page must not cost a present per line.
 
-    The same 256-line loop is timed on the visible page (which presents) and
-    on a hidden page (no present, the fast path). Drawing to the visible page
-    may be a little slower, but not the ~100x it was when every program line
-    triggered a full-frame present under the RUN poll.
+    Compare the actual SDL_RenderPresent count of the same 256-line loop on
+    the visible page (which presents) and on a hidden page (no present, the
+    fast path). Counting presents keeps the guard deterministic under CPU
+    contention, unlike the old wall-clock ratio; a present-per-line regression
+    would add ~256 presents on the visible loop.
+
+    The display-grid scanout alignment is disabled so a present does not wait
+    for the next frame boundary here; the pacing/alignment contract itself is
+    covered deterministically in tests/sdl_video_dirty_host.c.
     """
     if not os.path.isfile(SDL_BIN):
         pytest.skip("SDL2 backend not built (pkg-config sdl2 missing)")
-    program = (
-        "10 MODE 19\n"
-        "20 t=TIMER\n"
-        "30 FOR y=0 TO 127\n"
-        "40 LINE 0,y,320,y,RGB(y*2,0,0)\n"
-        "50 LINE 0,y+128,320,y+128,RGB(255-y*2,0,0)\n"
-        "60 NEXT y\n"
-        "70 VIS=TIMER-t\n"
-        "80 PAGE WRITE 1\n"
-        "90 t=TIMER\n"
-        "100 FOR y=0 TO 127\n"
-        "110 LINE 0,y,320,y,RGB(y*2,0,0)\n"
-        "120 LINE 0,y+128,320,y+128,RGB(255-y*2,0,0)\n"
-        "130 NEXT y\n"
-        "140 HID=TIMER-t\n"
-        "150 PAGE WRITE 0\n"
-        '160 PRINT "TIMESX";VIS;" ";HID\n'
-        "RUN\n"
-    )
-    env = dict(
-        os.environ,
-        SDL_VIDEODRIVER="dummy",
-        MMB_SDL_SERIAL="1",
-        MMB_DRIVE_ROOT=str(tmp_path / "root"),
-    )
-    proc = subprocess.run(
-        [SDL_BIN],
-        input=program,
-        text=True,
-        capture_output=True,
-        timeout=180,
-        env=env,
-    )
-    m = re.search(r"TIMESX(\d+)\s+(\d+)", proc.stdout)
-    assert m, proc.stdout + proc.stderr
-    vis, hid = int(m.group(1)), int(m.group(2))
-    assert vis < hid * 25 + 60, (
-        f"visible-page LINE loop took {vis} vs hidden {hid}; "
-        "the RUN poll is presenting per line again"
+
+    def run_count(name, page_write):
+        count_file = tmp_path / f"presents-{name}.txt"
+        program = (
+            "10 MODE 19\n"
+            f"20 {page_write}\n"
+            "30 FOR y=0 TO 127\n"
+            "40 LINE 0,y,320,y,RGB(y*2,0,0)\n"
+            "50 LINE 0,y+128,320,y+128,RGB(255-y*2,0,0)\n"
+            "60 NEXT y\n"
+            '70 PRINT "DONE"\n'
+            "RUN\n"
+        )
+        env = dict(
+            os.environ,
+            SDL_VIDEODRIVER="dummy",
+            MMB_SDL_SERIAL="1",
+            MMB_SDL_ALIGN_PRESENT="0",
+            MMB_SDL_PRESENT_COUNT=str(count_file),
+            MMB_DRIVE_ROOT=str(tmp_path / f"root-{name}"),
+        )
+        proc = subprocess.run(
+            [SDL_BIN],
+            input=program,
+            text=True,
+            capture_output=True,
+            timeout=180,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "DONE" in proc.stdout, proc.stdout + proc.stderr
+        assert count_file.is_file(), "present counter was not written"
+        return int(count_file.read_text().strip())
+
+    visible = run_count("visible", "REM")
+    hidden = run_count("hidden", "PAGE WRITE 1")
+    extra = visible - hidden
+    assert extra < 128, (
+        f"visible-page 256-line loop added {extra} presents over the hidden "
+        f"page ({visible} vs {hidden}); the RUN poll is presenting per line "
+        "again"
     )
 
 
