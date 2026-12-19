@@ -315,6 +315,29 @@ static int scenario_leave_resets(void)
 	return fails ? 1 : 0;
 }
 
+static int scenario_line_input(void)
+{
+	setup_locked(1);
+	at(30000);
+	mmb_line_input_begin();
+	at(60000);
+	mmb_afk_poll();
+	CHECK(!in_afk(), "active blocking line input blocks auto-lock");
+	at(300000);
+	mmb_afk_poll();
+	CHECK(!in_afk(), "long blocking line input stays busy");
+	at(400000);
+	mmb_activity_touch(); /* a key typed at the prompt */
+	mmb_line_input_end();
+	at(459999);
+	mmb_afk_poll();
+	CHECK(!in_afk(), "countdown restarts from prompt activity");
+	at(460000);
+	mmb_afk_poll();
+	CHECK(in_afk(), "triggers n minutes after the prompt ends");
+	return fails ? 1 : 0;
+}
+
 static int scenario_password(void)
 {
 	setup_locked(1);
@@ -362,6 +385,8 @@ int main(int argc, char **argv)
 		rc = scenario_ftp();
 	else if (strcmp(what, "leave") == 0)
 		rc = scenario_leave_resets();
+	else if (strcmp(what, "line_input") == 0)
+		rc = scenario_line_input();
 	else if (strcmp(what, "password") == 0)
 		rc = scenario_password();
 	else
@@ -443,6 +468,11 @@ def test_lock_after_blocked_by_background_juke_and_ftp(afk_idle_host):
 def test_lock_after_leave_resets_and_password_locks(afk_idle_host):
     _run_afk_scenario(afk_idle_host, "leave")
     _run_afk_scenario(afk_idle_host, "password")
+
+
+def test_lock_after_blocked_by_blocking_line_input(afk_idle_host):
+    """#1570: INPUT/LINE INPUT prompts stay busy and touch activity on keys."""
+    _run_afk_scenario(afk_idle_host, "line_input")
 
 
 def _lit_fraction(con) -> float:

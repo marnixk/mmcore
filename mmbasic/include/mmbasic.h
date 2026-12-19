@@ -290,6 +290,13 @@ void mmb_afk_key(char c);
 /* Background work (audio decode/mix). */
 void mmb_poll(void);
 
+/* Idle tracking for OPTION LOCK_AFTER. Any key/mouse/console switch touches
+ * activity; a blocking read_line marks itself active so AFK cannot start over
+ * an input prompt. */
+void mmb_activity_touch(void);
+void mmb_line_input_begin(void);
+void mmb_line_input_end(void);
+
 /* 1 while RUN is executing a program. */
 int mmb_is_running(void);
 

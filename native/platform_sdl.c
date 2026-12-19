@@ -354,6 +354,7 @@ static int sdl_read_line(char **out, int hide)
 			sdl_video_present();
 			continue;
 		}
+		mmb_activity_touch();
 		if (c == '\r' || c == '\n')
 		{
 			buf[n] = 0;
