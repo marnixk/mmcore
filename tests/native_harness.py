@@ -191,7 +191,26 @@ class NativeSession:
             self._fh.flush()
         return self
 
+    def _session_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def _close_script(self) -> None:
+        if self._fh:
+            try:
+                self._fh.close()
+            finally:
+                self._fh = None
+
     def start(self) -> subprocess.Popen:
+        if self._session_alive():
+            raise RuntimeError(
+                "native session already running (pid %d); call wait() or "
+                "stop() before starting another guest" % self._proc.pid
+            )
+        if self._proc is not None:
+            if self._proc.stdout is not None:
+                self._proc.stdout.close()
+            self._close_script()
         if not os.path.isfile(self.binary):
             raise RuntimeError("native SDL build missing: %s" % self.binary)
         if os.path.exists(self.script_path):
@@ -220,8 +239,15 @@ class NativeSession:
         return out
 
     def run(self, timeout: float = 30.0) -> str:
-        """Run the buffered script to completion and return stdout+stderr."""
-        self.start()
+        """Run the buffered script to completion and return stdout+stderr.
+
+        If the session was already launched with :meth:`start`, wait for that
+        same process instead of spawning a second guest and leaking the first.
+        """
+        if self._proc is not None and self._fh is None:
+            raise RuntimeError("native session already finished")
+        if self._proc is None:
+            self.start()
         return self.wait(timeout)
 
     def stop(self, timeout: float = 10.0) -> None:
