@@ -155,6 +155,10 @@ const char *sdl_video_window_title(void);
 /* Write the software framebuffer as a binary PPM (headless test/debug aid). */
 int sdl_video_dump_ppm(const char *path);
 
+/* MMB_SDL_PRESENT_COUNT=<path> writes the number of SDL_RenderPresent calls
+ * made since sdl_video_open() to that file at sdl_video_close(). Test/debug
+ * aid for checking present pacing without wall-clock timing. */
+
 /* Test/debug seams for the present alignment wait. The clock hook supplies the
  * monotonic microseconds used for pacing and the sleep hook is called with the
  * remaining microseconds; both must be a consistent fake, or NULL to restore
