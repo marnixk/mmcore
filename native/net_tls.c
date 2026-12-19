@@ -168,12 +168,24 @@ static int install_ca(SSL_CTX *ctx)
 	return n > 0 ? 0 : -1;
 }
 
+/* Wait briefly for socket readiness while keeping audio and background
+ * callbacks serviced, so a slow handshake/response never stalls playback. */
+static void tls_wait_fd(int fd, int events)
+{
+	struct pollfd p;
+
+	mmb_net_pump();
+	p.fd = fd;
+	p.events = (short)events;
+	p.revents = 0;
+	poll(&p, 1, 4);
+}
+
 int mmb_net_tls_open(const char *host, int port, int timeout_ms)
 {
 	struct addrinfo hints, *res = 0, *ai;
 	char ps[16];
 	int fd = -1, rc = -1, err = 0;
-	struct timeval tv;
 
 	tls_reset();
 	set_err("");
@@ -212,18 +224,49 @@ int mmb_net_tls_open(const char *host, int port, int timeout_ms)
 		if (errno == EINPROGRESS)
 		{
 			struct pollfd p;
-			int so = 0;
-			socklen_t sl = sizeof so;
+			unsigned start = mmb_now_ms();
+			int connected = 0;
 
 			p.fd = fd;
 			p.events = POLLOUT;
-			p.revents = 0;
-			if (poll(&p, 1, timeout_ms) > 0 &&
-			    getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &sl) == 0 &&
-			    so == 0)
+			for (;;)
+			{
+				int pr;
+				int so = 0;
+				socklen_t sl = sizeof so;
+
+				p.revents = 0;
+				mmb_net_pump();
+				pr = poll(&p, 1, 4);
+				if (pr > 0)
+				{
+					if (getsockopt(fd, SOL_SOCKET,
+						       SO_ERROR, &so, &sl) == 0 &&
+					    so == 0)
+						connected = 1;
+					else
+						err = so ? so : errno;
+					break;
+				}
+				if (pr < 0 && errno != EINTR)
+				{
+					err = errno;
+					break;
+				}
+				if (mmb_now_ms() - start >=
+				    (unsigned)timeout_ms)
+				{
+					err = ETIMEDOUT;
+					break;
+				}
+			}
+			if (connected)
 				break;
 		}
-		err = errno;
+		else
+			err = errno;
+		if (err == 0)
+			err = errno;
 		close(fd);
 		fd = -1;
 	}
@@ -235,19 +278,9 @@ int mmb_net_tls_open(const char *host, int port, int timeout_ms)
 		return -1;
 	}
 
-	/* Back to blocking with socket-level timeouts for the TLS handshake and
-	 * the request/response exchange. */
-	{
-		int fl = fcntl(fd, F_GETFL, 0);
-
-		if (fl >= 0)
-			fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
-	}
-	tv.tv_sec = timeout_ms / 1000;
-	tv.tv_usec = (timeout_ms % 1000) * 1000;
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-
+	/* The socket stays non-blocking for the handshake and every read/write:
+	 * cmd_web's wait loops pump audio between calls, and the handshake loop
+	 * below pumps while waiting on the peer. */
 	s_ctx = SSL_CTX_new(TLS_client_method());
 	if (!s_ctx)
 	{
@@ -286,15 +319,41 @@ int mmb_net_tls_open(const char *host, int port, int timeout_ms)
 		X509_VERIFY_PARAM_set1_host(param, host, 0);
 	}
 	s_fd = fd;
-	rc = SSL_connect(s_ssl);
-	if (rc != 1)
 	{
-		unsigned long e = ERR_get_error();
-		const char *m = e ? ERR_reason_error_string(e) : 0;
+		unsigned start = mmb_now_ms();
 
-		set_err(m ? m : "TLS handshake failed");
-		tls_reset();
-		return -1;
+		for (;;)
+		{
+			int se;
+
+			rc = SSL_connect(s_ssl);
+			if (rc == 1)
+				break;
+			se = SSL_get_error(s_ssl, rc);
+			if (se == SSL_ERROR_WANT_READ ||
+			    se == SSL_ERROR_WANT_WRITE)
+			{
+				if (mmb_now_ms() - start >=
+				    (unsigned)timeout_ms)
+				{
+					set_err("TLS handshake timeout");
+					tls_reset();
+					return -1;
+				}
+				tls_wait_fd(fd, se == SSL_ERROR_WANT_READ ?
+					    POLLIN : POLLOUT);
+				continue;
+			}
+			{
+				unsigned long e = ERR_get_error();
+				const char *m = e ?
+					ERR_reason_error_string(e) : 0;
+
+				set_err(m ? m : "TLS handshake failed");
+			}
+			tls_reset();
+			return -1;
+		}
 	}
 	if (s_verify && SSL_get_verify_result(s_ssl) != X509_V_OK)
 	{
@@ -319,6 +378,12 @@ int mmb_net_tls_send(const void *data, unsigned n)
 	case SSL_ERROR_WANT_READ:
 	case SSL_ERROR_WANT_WRITE:
 		return 0;
+	case SSL_ERROR_SYSCALL:
+		if (errno == EAGAIN || errno == EWOULDBLOCK ||
+		    errno == EINTR)
+			return 0;
+		set_err("TLS send failed");
+		return -1;
 	default:
 		set_err("TLS send failed");
 		return -1;
@@ -345,7 +410,8 @@ int mmb_net_tls_recv(void *data, unsigned maxn)
 		if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
 			return 0;
 		if (e == SSL_ERROR_SYSCALL && (errno == EAGAIN ||
-					       errno == EWOULDBLOCK))
+					       errno == EWOULDBLOCK ||
+					       errno == EINTR))
 			return 0;
 		if (e == SSL_ERROR_SYSCALL && errno == 0)
 		{
