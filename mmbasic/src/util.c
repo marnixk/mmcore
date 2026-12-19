@@ -719,7 +719,9 @@ char *mmb_read_line(int hide)
 		empty[0] = 0;
 		return empty;
 	}
+	mmb_line_input_begin();
 	rc = G.plat->read_line(&line, hide);
+	mmb_line_input_end();
 	if (rc == -2)
 	{
 		if (line)

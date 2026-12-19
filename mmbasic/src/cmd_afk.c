@@ -33,6 +33,7 @@ typedef struct {
  * app) also keep it fresh so the lock cannot fire out from under them. */
 static unsigned s_last_activity_ms;
 static int s_activity_primed;
+static int s_line_input_depth;
 static mmb_mouse_state s_last_mouse;
 static int s_mouse_primed;
 
@@ -40,6 +41,25 @@ void mmb_activity_touch(void)
 {
 	s_last_activity_ms = mmb_now_ms();
 	s_activity_primed = 1;
+}
+
+/* A blocking line prompt (INPUT, LINE INPUT, interactive OPTION prompt) runs
+ * its own key loop through the platform read_line hook. Mark it busy so
+ * LOCK_AFTER never starts AFK over the prompt. */
+void mmb_line_input_begin(void)
+{
+	s_line_input_depth++;
+}
+
+void mmb_line_input_end(void)
+{
+	if (s_line_input_depth > 0)
+		s_line_input_depth--;
+}
+
+static int line_input_active(void)
+{
+	return s_line_input_depth > 0;
 }
 
 static void activity_touch_at(unsigned now)
@@ -73,6 +93,8 @@ static int afk_any_busy(void)
 {
 	int i;
 
+	if (line_input_active())
+		return 1;
 	for (i = 0; i < MMB_MAX_CONSOLES; i++)
 	{
 		if (!g_mmb[i])
