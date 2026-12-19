@@ -57,6 +57,8 @@ extern "C" int mmb_net_kind(void)
 	return s_net_kind;
 }
 
+extern "C" void mmb_net_pump(void);
+
 extern "C" int mmb_net_open(int kind)
 {
 	TNetDeviceType type;
@@ -656,10 +658,11 @@ int mmb_net_tcp_open(const char *host, int port)
 			mmb_net_tcp_close();
 			return -1;
 		}
+		mmb_net_pump();
 		if (CScheduler::IsActive())
-			CScheduler::Get()->MsSleep(50);
+			CScheduler::Get()->MsSleep(5);
 		else
-			CTimer::SimpleMsDelay(50);
+			CTimer::SimpleMsDelay(5);
 	}
 }
 

@@ -71,8 +71,9 @@ void hub_layout_compute(hub_layout *L, int w, int h, int n_tabs, int tab_w)
 		content_h = 40 * p;
 	rect_set(&L->content, m, content_y, w - 2 * m, content_h);
 
-	/* Listing: wide splits into list + preview; narrow gives the list the
-	 * whole panel (the selected row expands with an inline preview). */
+	/* Listing: wide splits into list + a text-only side panel (the
+	 * `preview` rect keeps its size, #1561); narrow gives the list the
+	 * whole panel. */
 	if (L->mode == HUB_LAYOUT_WIDE)
 	{
 		int lw = (L->content.w - gap) * 60 / 100;

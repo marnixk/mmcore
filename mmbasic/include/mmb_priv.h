@@ -1703,6 +1703,10 @@ int mmb_net_tcp_peer_closed(void);
 void mmb_net_tcp_close(void);
 void mmb_net_tcp_debug_poll(void);
 void mmb_net_yield(void);
+/* Keep audio and background yield callbacks serviced while a blocking network
+ * transfer (HUB assets, WEB waits, TLS handshake) is in progress. Rate-limited
+ * internally so tight receive loops can call it every tick. */
+void mmb_net_pump(void);
 
 /* One UDP request/response round trip (NTP). Sends tx to host:port and waits
  * up to timeout_ms for a datagram. Returns bytes received, 0 on timeout,
@@ -1971,8 +1975,14 @@ int mmb_load_jpeg(const char *path, int x, int y);
 int mmb_load_jpeg_buf(const unsigned char *file, unsigned n, int x, int y);
 int mmb_load_png(const char *path, int x, int y, int has_trans, unsigned trans_rgb);
 int mmb_img_probe(const char *path, int *w, int *h);
+typedef void (*mmb_pump_fn)(void *ctx);
 int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
 			uint32_t **out, int *w, int *h);
+/* Same decode, but calls `pump` between stages and every few converted rows
+ * so a large image does not hold the main loop for its whole decode. */
+int mmb_png_decode_rgba_pump(const unsigned char *file, unsigned n,
+			     uint32_t **out, int *w, int *h,
+			     mmb_pump_fn pump, void *ctx);
 int mmb_png_encode_rgb(const unsigned char *rgb, int w, int h,
 		       unsigned char **out, unsigned *out_len);
 /* ---- PCX codec (#631): encode/decode for PAINT and the FILES preview ---- */

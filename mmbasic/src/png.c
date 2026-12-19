@@ -135,8 +135,9 @@ static int png_skip_plot(unsigned rgb, unsigned alpha, int has_trans, unsigned t
 	return 0;
 }
 
-int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
-			uint32_t **out, int *ow, int *oh)
+int mmb_png_decode_rgba_pump(const unsigned char *file, unsigned n,
+			     uint32_t **out, int *ow, int *oh,
+			     mmb_pump_fn pump, void *pump_ctx)
 {
 #ifndef HOST_PNG_TEST
 	upng_t *u;
@@ -146,9 +147,11 @@ int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
 	uint32_t *pix;
 	unsigned bpp;
 
-	*out = 0;
 	if (!file || !n || !out || !ow || !oh)
 		return -1;
+	*out = 0;
+	if (pump)
+		pump(pump_ctx);
 	u = upng_new_from_bytes(file, n);
 	if (!u)
 		return -1;
@@ -157,6 +160,8 @@ int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
 		upng_free(u);
 		return -1;
 	}
+	if (pump)
+		pump(pump_ctx);
 	w = upng_get_width(u);
 	h = upng_get_height(u);
 	fmt = upng_get_format(u);
@@ -182,6 +187,7 @@ int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
 		return -1;
 	}
 	for (j = 0; j < h; j++)
+	{
 		for (i = 0; i < w; i++)
 		{
 			const unsigned char *p = buf + (j * w + i) * bpp;
@@ -189,7 +195,12 @@ int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
 			unsigned rgb = mmb_rgb_pack(p[0], p[1], p[2]);
 			pix[j * w + i] = rgb | ((uint32_t)a << 24);
 		}
+		if (pump && (j & 31u) == 31u)
+			pump(pump_ctx);
+	}
 	upng_free(u);
+	if (pump)
+		pump(pump_ctx);
 	*out = pix;
 	*ow = (int)w;
 	*oh = (int)h;
@@ -200,8 +211,16 @@ int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
 	(void)out;
 	(void)ow;
 	(void)oh;
+	(void)pump;
+	(void)pump_ctx;
 	return -1;
 #endif
+}
+
+int mmb_png_decode_rgba(const unsigned char *file, unsigned n,
+			uint32_t **out, int *w, int *h)
+{
+	return mmb_png_decode_rgba_pump(file, n, out, w, h, 0, 0);
 }
 
 int mmb_png_decode(const unsigned char *file, unsigned n, int x, int y,
