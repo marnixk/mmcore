@@ -31,6 +31,9 @@ void mmb_front_feed_byte(char c);
 /* True while a full-screen app owns the keyboard. */
 int mmb_front_in_app(void);
 
+/* Same check for another virtual console's app state (read-only). */
+int mmb_front_in_app_console(int idx);
+
 /* True when the active console's REPL line editor holds no text. */
 int mmb_front_line_empty(void);
 

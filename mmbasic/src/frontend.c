@@ -311,6 +311,22 @@ int mmb_front_in_app(void)
 	       mmb_settings_active() || mmb_apptui_active() || mmb_in_hub();
 }
 
+int mmb_front_in_app_console(int idx)
+{
+	mmb *save_cur = g_cur;
+	int save_console = g_console;
+	int r;
+
+	if (idx < 0 || idx >= MMB_MAX_CONSOLES || !g_mmb[idx])
+		return 0;
+	g_console = idx;
+	g_cur = g_mmb[idx];
+	r = mmb_front_in_app();
+	g_console = save_console;
+	g_cur = save_cur;
+	return r;
+}
+
 static void submit(void)
 {
 	const char *result;
@@ -421,6 +437,7 @@ void mmb_front_feed_byte(char c)
 {
 	const char *seq = FRONT_SHOT_SEQ;
 
+	mmb_activity_touch();
 	if (s_shot_state > 0)
 	{
 		if (c == seq[s_shot_state])

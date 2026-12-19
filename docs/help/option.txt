@@ -47,6 +47,13 @@ Settings:
     the mode.
   RAM   FLASH [page]     STATUS ON|OFF
   VCC n    SLEEP n    SD TIMING FAST|NORMAL
+  LOCK_AFTER n
+    Auto-start the AFK screensaver after n idle minutes (0..1440; default 0
+    = off). Idle means no key, mouse movement, console switch, running
+    program or open app on any console; AFK starts only when the visible
+    console is at the prompt and no other console is running a program or
+    app. Uses the AFK command path, so OPTION AFK PASSWORD locks it. Shown
+    in OPTION LIST when non-zero; OPTION RESET clears it. See ~AFK~.
   SERIAL PULLUP ENABLE|DISABLE
   RTC CALIBRATE n   DS3231 ON|OFF   BASELINE ON|OFF
   USBKEYBOARD US|UK|DE|FR|ES [, NOLED]
@@ -161,4 +168,5 @@ Example:
     OPTION HUB URL "https://hub.mmcore.dev/"
     OPTION BOOT REPL
     OPTION AFK PASSWORD "open sesame"
+    OPTION LOCK_AFTER 10
     OPTION LIST

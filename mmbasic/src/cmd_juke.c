@@ -1533,6 +1533,11 @@ int mmb_in_juke(void)
 	return U.active;
 }
 
+int mmb_juke_playing(void)
+{
+	return s_q.active;
+}
+
 /* In-JUKE player gain: the same app gain PLAY VOLUME drives. */
 static void juke_volume(int delta)
 {

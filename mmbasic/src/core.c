@@ -1236,6 +1236,24 @@ static void bind_scalar_arg_v(mmb_var *v, const char *name, int type)
 	}
 }
 
+/* Effective scalar type of parameter `i` of SUB/FUNCTION `si`: the declared
+ * AS type, else the name suffix, else OPTION DEFAULT (float). Resolving this
+ * from the callee's declaration keeps a caller's same-named LOCAL/global of a
+ * different type from capturing the parameter during binding (#1557). */
+static int scalar_arg_type(int si, int i)
+{
+	int type = G.subs[si].arg_type[i];
+	char nbuf[MMB_MAX_NAME];
+	if (type)
+		return type;
+	strncpy(nbuf, G.subs[si].args[i], MMB_MAX_NAME - 1);
+	nbuf[MMB_MAX_NAME - 1] = 0;
+	type = mmb_type_suffix(nbuf);
+	if (type)
+		return type;
+	return G.opt.default_type ? G.opt.default_type : T_NUM;
+}
+
 /* Double the SUB table when it is full (#1303). The 129th definition used to
  * fail with a misleading ?OUT OF MEMORY; the table now grows like the
  * program store. */
@@ -2828,7 +2846,7 @@ static int call_named_sub_si(const char *name, int si, int cache_args)
 	{
 		mmb_var *v;
 		int idx = 0;
-		int atype = G.subs[si].arg_sid[i] >= 0 ? T_STRUCT : G.subs[si].arg_type[i];
+		int atype = G.subs[si].arg_sid[i] >= 0 ? T_STRUCT : scalar_arg_type(si, i);
 		strncpy(G.gosub_saven[g][i], G.subs[si].args[i], MMB_MAX_NAME - 1);
 		G.gosub_saven[g][i][MMB_MAX_NAME - 1] = 0;
 		/* Look the caller's binding up with the declared type so a value
@@ -2861,7 +2879,7 @@ static int call_named_sub_si(const char *name, int si, int cache_args)
 				v = mmb_find_var_ref(G.subs[si].args[i],
 						     G.subs[si].args[i], atype, 1, 0,
 						     &idx);
-			bind_scalar_arg_v(v, G.subs[si].args[i], G.subs[si].arg_type[i]);
+			bind_scalar_arg_v(v, G.subs[si].args[i], atype);
 			if (i < narg)
 			{
 				if (v)

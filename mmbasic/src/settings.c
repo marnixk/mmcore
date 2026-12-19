@@ -221,6 +221,14 @@ static void apply_core(const char *k, const char *v)
 		G.opt.vcc = parse_vcc(v);
 	else if (mmb_keyword_eq(k, "sleep"))
 		G.opt.sleep_min = parse_int(v);
+	else if (mmb_keyword_eq(k, "lock_after"))
+	{
+		G.opt.lock_after = parse_int(v);
+		if (G.opt.lock_after < 0)
+			G.opt.lock_after = 0;
+		if (G.opt.lock_after > 1440)
+			G.opt.lock_after = 1440;
+	}
 	else if (mmb_keyword_eq(k, "sd_fast"))
 		G.opt.sd_fast = parse_int(v);
 	else if (mmb_keyword_eq(k, "serial_pullup"))
@@ -450,6 +458,7 @@ void mmb_settings_save(void)
 		append(buf, sizeof(buf), "\n");
 	}
 	kv_int(buf, sizeof(buf), "sleep", G.opt.sleep_min);
+	kv_int(buf, sizeof(buf), "lock_after", G.opt.lock_after);
 	kv_int(buf, sizeof(buf), "sd_fast", G.opt.sd_fast);
 	kv_int(buf, sizeof(buf), "serial_pullup", G.opt.serial_pullup);
 	kv_int(buf, sizeof(buf), "rtc_cal", G.opt.rtc_cal);

@@ -205,6 +205,7 @@ typedef struct mmb_options {
 	int vcc_mv;            /* millivolts * 10? store as float via vcc */
 	double vcc;
 	int sleep_min;
+	int lock_after;        /* OPTION LOCK_AFTER: idle minutes before auto-AFK (0 off) */
 	int sd_fast;
 	int serial_pullup;
 	int rtc_cal;
@@ -1204,6 +1205,8 @@ void mmb_cmd_play(void);
 void mmb_cmd_beep(void);
 void mmb_cmd_juke(void);
 int mmb_in_juke(void);
+/* Non-zero while the JUKE queue is playing, even with its screen closed. */
+int mmb_juke_playing(void);
 const char *mmb_juke_key(char c);
 void mmb_juke_close(void);
 void mmb_juke_poll(void);
@@ -1871,6 +1874,9 @@ int mmb_in_afk(void);
 void mmb_afk_key(char c);
 void mmb_afk_poll(void);
 void mmb_afk_hash_password(const char *pass, char *out, int outsz);
+/* Machine-wide last user activity for OPTION LOCK_AFTER (any console key,
+ * mouse movement, or console switch). */
+void mmb_activity_touch(void);
 
 /* Cold-boot the app layer on a warm reset: each clears every console's state
  * and the shared session data the app keeps. Called from mmb_console_reset(). */
