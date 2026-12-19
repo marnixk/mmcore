@@ -34,8 +34,28 @@ Ctrl+C no longer exits while the lock is armed. The password
 is stored as a hash in .mmbasic.ini and is never printed by OPTION LIST; this is
 a deterrent, not real security.
 
+Auto-lock:
+
+    OPTION LOCK_AFTER n   n = 0..1440 minutes, default 0 (off)
+
+When LOCK_AFTER is non-zero and no key, mouse movement, console switch,
+running program or open app has occurred on any console for n minutes, AFK
+starts by itself on the visible console - provided that console is sitting at
+the prompt. It will not start while a program runs on any console, while any
+full-screen app is open (editor, FILES, JUKE, TERM, CONNECT, HUB and so on),
+while JUKE is still playing in the background, or while the FTP server is
+running. Busy consoles keep the idle timer from expiring. Starting AFK this way
+uses the same path as the AFK command, so OPTION AFK PASSWORD locks it too. A
+partly typed prompt line is kept. Any key, mouse movement or console switch
+restarts the countdown, as does leaving AFK.
+
+OPTION LOCK_AFTER 0 turns auto-lock off; OPTION RESET also clears it, and
+OPTION LIST shows it only when non-zero.
+
 Example:
 
     AFK
     OPTION AFK PASSWORD "open sesame"
     OPTION AFK PASSWORD FORGET
+    OPTION LOCK_AFTER 10
+    OPTION LOCK_AFTER 0

@@ -1,4 +1,6 @@
 #include "mmb_priv.h"
+#include "frontend.h"
+#include "session.h"
 
 /*
  * AFK: a Win31 "Mystify"-style screensaver. Two polygons of 3-6 vertices
@@ -25,6 +27,67 @@ typedef struct {
 	int hx[AFK_HIST];
 	int hy[AFK_HIST];
 } afk_vert;
+
+/* Machine-wide idle tracker for OPTION LOCK_AFTER. Any key, mouse movement
+ * or console switch resets it; busy consoles (running a program or an open
+ * app) also keep it fresh so the lock cannot fire out from under them. */
+static unsigned s_last_activity_ms;
+static int s_activity_primed;
+static mmb_mouse_state s_last_mouse;
+static int s_mouse_primed;
+
+void mmb_activity_touch(void)
+{
+	s_last_activity_ms = mmb_now_ms();
+	s_activity_primed = 1;
+}
+
+static void activity_touch_at(unsigned now)
+{
+	s_last_activity_ms = now;
+	s_activity_primed = 1;
+}
+
+static void afk_track_mouse(unsigned now)
+{
+	mmb_mouse_state m;
+
+	if (!mmb_mouse_read(&m) || !m.present)
+	{
+		s_mouse_primed = 0;
+		return;
+	}
+	if (!s_mouse_primed)
+	{
+		s_last_mouse = m;
+		s_mouse_primed = 1;
+		return;
+	}
+	if (m.x != s_last_mouse.x || m.y != s_last_mouse.y ||
+	    m.buttons != s_last_mouse.buttons || m.wheel != s_last_mouse.wheel)
+		activity_touch_at(now);
+	s_last_mouse = m;
+}
+
+static int afk_any_busy(void)
+{
+	int i;
+
+	for (i = 0; i < MMB_MAX_CONSOLES; i++)
+	{
+		if (!g_mmb[i])
+			continue;
+		if (g_mmb[i]->running)
+			return 1;
+		if (mmb_front_in_app_console(i))
+			return 1;
+	}
+	if (mmb_juke_playing())
+		return 1;
+	if (mmb_ftp_running())
+		return 1;
+	return 0;
+}
 
 static struct {
 	int active;
@@ -243,6 +306,8 @@ static void afk_leave(void)
 	 * black HDMI plane the console cannot recover (CMM2 Ctrl-C also homes
 	 * PAGE WRITE), so afk_leave does not save them. */
 	mmb_gfx_reset_console(1);
+	/* Leaving AFK is user activity: restart the idle countdown from now. */
+	activity_touch_at(mmb_now_ms());
 }
 
 /* OPTION AFK PASSWORD: stop the animation and draw the lock prompt over the
@@ -371,12 +436,58 @@ void mmb_afk_key(char c)
 		afk_leave();
 }
 
+/* Start AFK on the visible console once the machine has been idle for
+ * OPTION LOCK_AFTER minutes. It uses mmb_cmd_afk() so the saved mode and the
+ * OPTION AFK PASSWORD lock behave exactly like the command. */
+static void afk_auto_lock(unsigned now)
+{
+	int i;
+	unsigned idle;
+
+	if (G.opt.lock_after <= 0)
+		return;
+	if (mmb_console_visible() != g_console)
+		return;
+	if (G.running || mmb_front_in_app())
+		return;
+	for (i = 0; i < MMB_MAX_CONSOLES; i++)
+	{
+		if (i == g_console || !g_mmb[i])
+			continue;
+		if (g_mmb[i]->running)
+			return;
+		if (mmb_front_in_app_console(i))
+			return;
+	}
+	if (mmb_juke_playing() || mmb_ftp_running())
+		return;
+	idle = now - s_last_activity_ms;
+	if (idle < (unsigned)G.opt.lock_after * 60000u)
+		return;
+	mmb_cmd_afk();
+	activity_touch_at(now);
+}
+
 void mmb_afk_poll(void)
 {
-	unsigned now;
-	if (!A.active || A.locked)
+	unsigned now = mmb_now_ms();
+
+	afk_track_mouse(now);
+	if (!A.active)
+	{
+		if (!s_activity_primed)
+		{
+			s_activity_primed = 1;
+			s_last_activity_ms = now;
+		}
+		else if (afk_any_busy())
+			s_last_activity_ms = now;
+		else
+			afk_auto_lock(now);
 		return;
-	now = mmb_now_ms();
+	}
+	if (A.locked)
+		return;
 	if (now < A.last_ms + AFK_FRAME_MS)
 		return;
 	A.last_ms = now;
