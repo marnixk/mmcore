@@ -130,6 +130,38 @@ def test_option_persists_to_hidden_ini(console):
     assert "[core]" in ini
 
 
+def test_option_lock_after_parse_list_persist_reset(console):
+    """#1562: OPTION LOCK_AFTER n (0..1440 min) persists and lists."""
+    assert console.send_line("FACTORY_RESET") == "Factory defaults restored"
+    listed = console.send_line("OPTION LIST")
+    assert "LOCK_AFTER" not in listed
+    all_listed = console.send_line("OPTION LIST ALL")
+    assert "OPTION LOCK_AFTER 0" in all_listed
+    ini = _read_ini(console)
+    assert "lock_after=0" in ini
+
+    assert console.send_line("OPTION LOCK_AFTER 5") == ""
+    assert "OPTION LOCK_AFTER 5" in console.send_line("OPTION LIST")
+    assert "lock_after=5" in _read_ini(console)
+
+    for bad in ("-1", "1441"):
+        out = console.send_line(f"OPTION LOCK_AFTER {bad}")
+        assert "INVALID ARGUMENT" in out.upper(), out
+    assert "OPTION LOCK_AFTER 5" in console.send_line("OPTION LIST")
+
+    assert console.send_line("OPTION LOCK_AFTER 1440") == ""
+    assert "OPTION LOCK_AFTER 1440" in console.send_line("OPTION LIST")
+    assert console.send_line("OPTION LOCK_AFTER 0") == ""
+    assert "LOCK_AFTER" not in console.send_line("OPTION LIST")
+    assert "lock_after=0" in _read_ini(console)
+
+    assert console.send_line("OPTION LOCK_AFTER 7") == ""
+    assert console.send_line("OPTION RESET") == ""
+    assert "LOCK_AFTER" not in console.send_line("OPTION LIST")
+    assert "lock_after=0" in _read_ini(console)
+    assert console.send_line("PRINT 1+1") == "2"
+
+
 def test_option_fastdraw_defaults_off_and_is_not_persisted(console):
     """#1433: OPTION FASTDRAW is off by default and listed, but per-session.
 

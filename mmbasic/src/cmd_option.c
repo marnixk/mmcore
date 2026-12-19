@@ -890,6 +890,15 @@ static void option_dispatch(void)
 		G.opt.sleep_min = (int)mmb_as_int(mmb_expr());
 		return;
 	}
+	if (mmb_match("LOCK_AFTER"))
+	{
+		int64_t n = mmb_as_int(mmb_expr());
+		if (n < 0 || n > 1440)
+			mmb_error("?Invalid argument");
+		G.opt.lock_after = (int)n;
+		mmb_activity_touch();
+		return;
+	}
 	if (mmb_match("SD"))
 	{
 		if (!mmb_match("TIMING"))
@@ -1530,6 +1539,8 @@ void mmb_option_list(int all)
 	}
 	if (all || G.opt.sleep_min)
 		ol_line_int(&n, "OPTION SLEEP ", G.opt.sleep_min);
+	if (all || G.opt.lock_after)
+		ol_line_int(&n, "OPTION LOCK_AFTER ", G.opt.lock_after);
 	if (all || G.opt.sd_fast)
 		ol_line(&n, G.opt.sd_fast ? "OPTION SD TIMING FAST" : "OPTION SD TIMING NORMAL");
 	if (all || G.opt.serial_pullup)

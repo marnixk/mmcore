@@ -358,6 +358,7 @@ static int console_do_switch(int idx)
 	/* A console whose program was suspended resumes where it left off. */
 	if (G.run_suspended)
 		mmb_resume_program();
+	mmb_activity_touch();
 	return 1;
 }
 
@@ -373,6 +374,7 @@ int mmb_console_switch(int idx)
 		s_pending = -1;
 		return 0;
 	}
+	mmb_activity_touch();
 	if (mmb_is_running())
 	{
 		s_pending = idx;
