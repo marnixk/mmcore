@@ -27,7 +27,7 @@ DRIVER = r"""
 
 static uint16_t buf[W * H];
 static int fails;
-static int last_adv, last_pw, last_ph;
+static int last_adv, last_pw, last_ph, last_maxh;
 
 static uint16_t pack(unsigned rgb)
 {
@@ -45,7 +45,8 @@ static void check(const char *name, int cond)
 	}
 }
 
-static void dec_at(const char *body, int p2, unsigned bg_rgb, int oy)
+static void dec_lim_at(const char *body, int p2, unsigned bg_rgb, int oy,
+		       int clip_h)
 {
 	sixel_config c;
 	sixel_image s;
@@ -56,7 +57,7 @@ static void dec_at(const char *body, int p2, unsigned bg_rgb, int oy)
 	c.pix = buf;
 	c.stride = W;
 	c.width = W;
-	c.height = H;
+	c.height = clip_h;
 	c.ox = 0;
 	c.oy = oy;
 	c.p2 = p2;
@@ -69,6 +70,12 @@ static void dec_at(const char *body, int p2, unsigned bg_rgb, int oy)
 	last_adv = s.advance_h;
 	last_pw = s.painted_w;
 	last_ph = s.painted_h;
+	last_maxh = s.maxh;
+}
+
+static void dec_at(const char *body, int p2, unsigned bg_rgb, int oy)
+{
+	dec_lim_at(body, p2, bg_rgb, oy, H);
 }
 
 static void dec(const char *body, int p2, unsigned bg_rgb)
@@ -141,6 +148,17 @@ int main(void)
 	check("raster_at_offset",
 	      px(0, 9) == red && px(0, 14) == red && px(0, 15) == 0 &&
 	      px(3, 14) == red && px(4, 9) == 0 && last_adv == 6);
+
+	/* A raster taller than the target (DECSTBM region bottom passed as
+	 * height) is clamped to that bottom and maxh never exceeds it. */
+	dec_lim_at("\"1;1;4;30#1;2;100;0;0!4~-!4~-!4~", 1, 0, 0, 16);
+	check("raster_clamped_to_region",
+	      last_maxh == 16 && px(0, 15) == red && px(0, 16) == 0 &&
+	      last_adv == 16);
+	dec_lim_at("\"1;1;4;30#1;2;100;0;0!4~-!4~-!4~", 1, 0, 9, 16);
+	check("raster_clamped_below_offset",
+	      last_maxh == 7 && px(0, 9) == red && px(0, 15) == red &&
+	      px(0, 16) == 0);
 
 	/* 6. DEC HLS vectors; hue 0 is blue and saturation 0 is grey. */
 	dec("#0;1;0;50;100~", 0, 0);

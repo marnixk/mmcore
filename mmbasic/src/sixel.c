@@ -241,7 +241,8 @@ static void six_finish_raster(sixel_image *s)
 	}
 	if (s->npar >= 4 && s->par[3] > 0)
 	{
-		int h = s->par[3];
+		int raw_h = s->par[3];
+		int h = raw_h;
 
 		if (h > s->height - s->oy - by)
 			h = s->height - s->oy - by;
@@ -249,8 +250,14 @@ static void six_finish_raster(sixel_image *s)
 			h = 0;
 		/* The clip box is image-relative.  TERM may start the image
 		 * below the top of the pane, so include that offset or the
-		 * whole raster is clipped away. */
+		 * whole raster is clipped away.  Never exceed the target
+		 * height (the DECSTBM bottom inside a sub-region). */
+		s->raster_bottom = by + raw_h;
 		s->maxh = by + h;
+		if (s->maxh > s->height - s->oy)
+			s->maxh = s->height - s->oy;
+		if (s->maxh < 0)
+			s->maxh = 0;
 		s->advance_h = h;
 		fh = h;
 		have_h = 1;
