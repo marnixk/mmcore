@@ -3,6 +3,7 @@
 #include "net_rxbuf.h"
 #include "sixel.h"
 #include "jxl_dec.h"
+#include <stdio.h>
 #include <string.h>
 
 #define IAC   255
@@ -221,6 +222,7 @@ typedef struct {
 	int img_dirty;         /* a sixel updated the plane since the last draw */
 	int img_x, img_y, img_w, img_h;
 	int img_lo, img_hi;    /* pane rows the image covers */
+	char status_key[256];  /* last status-bar content drawn/presented */
 	int sav_row;
 	int sav_col;
 	int scroll_top;        /* DECSTBM scrolling region, 0-based inclusive */
@@ -1820,6 +1822,50 @@ static void term_put_hot(int x, int y, const char *s, char hot, unsigned fg,
 	}
 }
 
+static void term_status_right_text(char *right, unsigned maxn)
+{
+	char echo[16];
+	char mixed[80];
+	int n;
+
+	if (!maxn)
+		return;
+	right[0] = 0;
+	if (T.connecting)
+	{
+		if (mmb_net_tcp_cancelling())
+			strncpy(right, "Cancelling...", maxn - 1);
+		else
+			strncpy(right, "Connecting...", maxn - 1);
+	}
+	else if (T.net_fail && T.net_msg[0])
+		strncpy(right, T.net_msg, maxn - 1);
+	else if (T.demo)
+		strncpy(right, "demo", maxn - 1);
+	else if (!T.host[0] && !T.tcp && !T.connecting)
+		strncpy(right, "Disconnected", maxn - 1);
+	else if (T.host[0])
+		fmt_hostport(right, maxn);
+	right[maxn - 1] = 0;
+	strcpy(echo, term_want_echo() ? "Echo ON" : "Echo OFF");
+	if (right[0])
+	{
+		strncpy(mixed, echo, sizeof(mixed) - 1);
+		mixed[sizeof(mixed) - 1] = 0;
+		n = (int)strlen(mixed);
+		if (n + 2 < (int)sizeof(mixed))
+		{
+			mixed[n] = ' ';
+			mixed[n + 1] = 0;
+			strncat(mixed, right, sizeof(mixed) - 1 - (unsigned)n - 1);
+		}
+		strncpy(right, mixed, maxn - 1);
+	}
+	else
+		strncpy(right, echo, maxn - 1);
+	right[maxn - 1] = 0;
+}
+
 static void term_draw_status(void)
 {
 	char right[64];
@@ -1841,47 +1887,68 @@ static void term_draw_status(void)
 		term_cell(x0 + 14 * TM_CW, y, 177, fg, bg);
 		term_cell(x0 + 15 * TM_CW, y, 178, fg, bg);
 	}
-	right[0] = 0;
-	if (T.connecting)
-	{
-		if (mmb_net_tcp_cancelling())
-			strncpy(right, "Cancelling...", sizeof(right) - 1);
-		else
-			strncpy(right, "Connecting...", sizeof(right) - 1);
-	}
-	else if (T.net_fail && T.net_msg[0])
-		strncpy(right, T.net_msg, sizeof(right) - 1);
-	else if (T.demo)
-		strncpy(right, "demo", sizeof(right) - 1);
-	else if (!T.host[0] && !T.tcp && !T.connecting)
-		strncpy(right, "Disconnected", sizeof(right) - 1);
-	else if (T.host[0])
-		fmt_hostport(right, sizeof(right));
-	{
-		char echo[16];
-		char mixed[80];
-		strcpy(echo, term_want_echo() ? "Echo ON" : "Echo OFF");
-		if (right[0])
-		{
-			strncpy(mixed, echo, sizeof(mixed) - 1);
-			mixed[sizeof(mixed) - 1] = 0;
-			n = (int)strlen(mixed);
-			if (n + 2 < (int)sizeof(mixed))
-			{
-				mixed[n] = ' ';
-				mixed[n + 1] = 0;
-				strncat(mixed, right, sizeof(mixed) - 1 - (unsigned)n - 1);
-			}
-			strncpy(right, mixed, sizeof(right) - 1);
-		}
-		else
-			strncpy(right, echo, sizeof(right) - 1);
-	}
-	right[sizeof(right) - 1] = 0;
+	term_status_right_text(right, sizeof(right));
 	n = (int)strlen(right);
 	if (n > T.vid_cols)
 		n = T.vid_cols;
 	term_put_str_bg((T.vid_cols - n) * TM_CW, y, right, fg, bg);
+}
+
+/* The status bar is not part of the pane/image AABB.  It is only redrawn and
+ * presented when its contents changed (or a full repaint wiped the page). */
+static void term_status_key(char *key, int maxn)
+{
+	char right[64];
+	int y = term_status_y();
+
+	if (T.mode80x25)
+		snprintf(key, (size_t)maxn, "80x25|%d|%d|%d", T.vid_cols,
+			 T.cell_h, y);
+	else if (T.menu || T.alt_pend)
+	{
+		term_status_right_text(right, sizeof(right));
+		snprintf(key, (size_t)maxn, "M|%d|%d|%d|%d|%d|%d|%dx%d|%s",
+			 T.menu, T.alt_pend, T.demo, T.connecting,
+			 mmb_net_tcp_cancelling() ? 1 : 0,
+			 term_want_echo() ? 1 : 0, T.vid_cols, T.cell_h,
+			 right);
+	}
+	else if (T.sb_view > 0 || T.sb_search)
+		snprintf(key, (size_t)maxn, "S|%d|%d|%d|%d|%d|%s",
+			 T.sb_search, T.sb_view, T.sb_hl, T.vid_cols,
+			 T.cell_h, T.sb_query);
+	else
+		snprintf(key, (size_t)maxn, "B|%d|%d|%d", T.vid_cols,
+			 T.cell_h, y);
+}
+
+/* Returns 1 when the status bar was redrawn and should be presented on its
+ * own (not folded into the pane/image rectangle). */
+static int term_status_sync(int force)
+{
+	char key[256];
+	int changed;
+
+	term_status_key(key, (int)sizeof(key));
+	changed = force || !T.status_key[0] ||
+		  strcmp(key, T.status_key) != 0;
+	if (changed)
+	{
+		if (!T.mode80x25)
+		{
+			if (T.menu || T.alt_pend)
+				term_draw_status();
+			else if (T.sb_view > 0 || T.sb_search)
+				term_draw_sb_status();
+			else
+				mmb_gfx_fill_rect_topdown(0, term_status_y(),
+							  T.vid_cols * TM_CW,
+							  T.cell_h, TM_BG);
+		}
+		strncpy(T.status_key, key, sizeof(T.status_key) - 1);
+		T.status_key[sizeof(T.status_key) - 1] = 0;
+	}
+	return changed && !T.mode80x25;
 }
 
 /* Drop-down row -> selectable item index, or -1 for a separator. */
@@ -2070,6 +2137,39 @@ static void term_rect_union(int *ax, int *ay, int *aw, int *ah,
 	*ah = y2 - *ay;
 }
 
+/* Record an image update in the pending dirty rectangle.  A burst of images
+ * (or a raster strip plus a full frame) must present their union, not just
+ * whichever arrived last. */
+static void term_img_union(int x, int y, int w, int h, int lo, int hi)
+{
+	if (lo < 0)
+		lo = 0;
+	if (hi >= T.pane_rows)
+		hi = T.pane_rows - 1;
+	if (T.img_dirty)
+	{
+		int ax = T.img_x, ay = T.img_y, aw = T.img_w, ah = T.img_h;
+
+		term_rect_union(&ax, &ay, &aw, &ah, x, y, w, h);
+		T.img_x = ax;
+		T.img_y = ay;
+		T.img_w = aw;
+		T.img_h = ah;
+		if (lo < T.img_lo)
+			T.img_lo = lo;
+		if (hi > T.img_hi)
+			T.img_hi = hi;
+		return;
+	}
+	T.img_x = x;
+	T.img_y = y;
+	T.img_w = w;
+	T.img_h = h;
+	T.img_lo = lo;
+	T.img_hi = hi;
+	T.img_dirty = 1;
+}
+
 static void term_present_async_rect(int x, int y, int w, int h)
 {
 	uint16_t *pg;
@@ -2115,7 +2215,7 @@ static void term_guard_present(void)
 
 static void term_draw(void)
 {
-	int r, saved, lo, hi, full_screen;
+	int r, saved, lo, hi, full_screen, status_present;
 
 	if (s_term_bg)
 	{
@@ -2159,18 +2259,9 @@ static void term_draw(void)
 				term_yield();
 		}
 	}
-	if (T.menu || T.alt_pend)
-		term_draw_status();
-	else if (T.sb_view > 0 || T.sb_search)
-		term_draw_sb_status();
-	else if (T.mode80x25)
-	{
-		if (T.pane_rows > 0)
-			term_draw_row(T.pane_rows - 1);
-	}
-	else
-		mmb_gfx_fill_rect_topdown(0, term_status_y(), T.vid_cols * TM_CW,
-					  T.cell_h, TM_BG);
+	status_present = term_status_sync(full_screen);
+	if (T.mode80x25 && !(T.menu || T.alt_pend) && T.pane_rows > 0)
+		term_draw_row(T.pane_rows - 1);
 	term_draw_menu();
 	term_draw_dlg();
 	if (full_screen)
@@ -2187,24 +2278,22 @@ static void term_draw(void)
 		int px = 0, py = 0, pw = 0, ph = 0;
 		int x0 = T.pane_left * TM_CW;
 		int pane_w = term_width() * TM_CW;
-		int pane_h = term_fb_h();
+		int pane_h = T.pane_rows * T.cell_h;
+		int pane_bottom = T.pane_top + pane_h;
 
 		if (T.menu || T.alt_pend)
 		{
 			int top_h = T.menu ? (TM_MENU_ROWS + 3) * T.cell_h : T.cell_h;
 
-			term_rect_union(&px, &py, &pw, &ph, x0, 0, pane_w, pane_h);
+			term_rect_union(&px, &py, &pw, &ph, x0, T.pane_top,
+					pane_w, pane_h);
 			term_rect_union(&px, &py, &pw, &ph, 0, 0,
 					T.vid_cols * TM_CW, top_h);
-			term_rect_union(&px, &py, &pw, &ph, 0, term_status_y(),
-					T.vid_cols * TM_CW, T.cell_h);
 		}
 		else if (T.sb_view > 0 || T.sb_search)
 		{
 			term_rect_union(&px, &py, &pw, &ph, 0, 0,
-					T.vid_cols * TM_CW, pane_h);
-			term_rect_union(&px, &py, &pw, &ph, 0, term_status_y(),
-					T.vid_cols * TM_CW, T.cell_h);
+					T.vid_cols * TM_CW, pane_bottom);
 		}
 		else if (T.img_dirty)
 		{
@@ -2226,6 +2315,14 @@ static void term_draw(void)
 							T.pane_top + a * T.cell_h,
 							pane_w, (e - a + 1) * T.cell_h);
 				}
+				/* A mid-cell image starts below the top of row
+				 * T.img_lo; include that whole row when it is dirty
+				 * so the scanlines above T.img_y are not clipped. */
+				if (T.img_y > T.pane_top + T.img_lo * T.cell_h &&
+				    a <= T.img_lo && b >= T.img_lo)
+					term_rect_union(&px, &py, &pw, &ph, x0,
+							T.pane_top + T.img_lo * T.cell_h,
+							pane_w, T.cell_h);
 				if (b > T.img_hi)
 				{
 					int s = a > T.img_hi + 1 ? a : T.img_hi + 1;
@@ -2235,8 +2332,6 @@ static void term_draw(void)
 							pane_w, (b - s + 1) * T.cell_h);
 				}
 			}
-			term_rect_union(&px, &py, &pw, &ph, 0, term_status_y(),
-					T.vid_cols * TM_CW, T.cell_h);
 		}
 		else if (lo >= 0 && hi >= lo)
 		{
@@ -2244,13 +2339,15 @@ static void term_draw(void)
 			int rh = (hi - lo + 1) * T.cell_h;
 
 			term_rect_union(&px, &py, &pw, &ph, x0, y, pane_w, rh);
-			term_rect_union(&px, &py, &pw, &ph, 0, term_status_y(),
-					T.vid_cols * TM_CW, T.cell_h);
 		}
 		else
-			term_rect_union(&px, &py, &pw, &ph, x0, 0, pane_w, pane_h);
+			term_rect_union(&px, &py, &pw, &ph, x0, T.pane_top,
+					pane_w, pane_h);
 		if (pw > 0 && ph > 0)
 			term_present_async_rect(px, py, pw, ph);
+		if (status_present)
+			term_present_async_rect(0, term_status_y(),
+						T.vid_cols * TM_CW, T.cell_h);
 	}
 	G.gfx.write_page = saved;
 	T.need_draw = 0;
@@ -2862,23 +2959,18 @@ static void term_dlg_refresh(void)
 
 static void term_overlay_chrome(void)
 {
-	int saved;
+	int saved, status_present;
 
 	saved = G.gfx.write_page;
 	G.gfx.write_page = TM_PAGE;
 	term_guard_present();
-	term_draw_status();
+	status_present = term_status_sync(0);
 	term_draw_menu();
-	{
-		int px = 0, py = 0, pw = 0, ph = 0;
-
-		term_rect_union(&px, &py, &pw, &ph, 0, 0, T.vid_cols * TM_CW,
+	term_present_async_rect(0, 0, T.vid_cols * TM_CW,
 				(TM_MENU_ROWS + 3) * T.cell_h);
-		term_rect_union(&px, &py, &pw, &ph, 0, term_status_y(),
-				T.vid_cols * TM_CW, T.cell_h);
-		if (pw > 0 && ph > 0)
-			term_present_async_rect(px, py, pw, ph);
-	}
+	if (status_present)
+		term_present_async_rect(0, term_status_y(),
+					T.vid_cols * TM_CW, T.cell_h);
 	G.gfx.write_page = saved;
 	term_serial_dump();
 }
@@ -3808,6 +3900,10 @@ static void term_bm_connect(void)
 	T.mode80x25 = b->mode80x25 ? 1 : 0;
 	T.letterbox = T.mode80x25 ? 0 : (b->letterboxed ? 1 : 0);
 	term_reset_pen();
+	/* Mode/resolution/cell_h may all change here; drop the plane like the
+	 * View cycle does so the next image allocates the new geometry. */
+	term_plane_free(g_console);
+	T.img_dirty = 0;
 	term_apply_session_mode();
 	term_layout();
 	term_reset_scroll_region();
@@ -5761,17 +5857,18 @@ static void term_draw_image(const mmb_img_rgb *img, const term_draw_opts *o)
 				    c < term_width())
 					P.cov[r * TM_MAX_COLS + c] = 1;
 	}
-	T.img_x = T.pane_left * TM_CW + (int)x0;
-	T.img_y = T.pane_top + (int)y0;
-	T.img_w = (int)(x1 - x0);
-	T.img_h = (int)(y1 - y0);
-	T.img_lo = (int)(y0 / T.cell_h);
-	T.img_hi = (int)((y1 - 1) / T.cell_h);
-	if (T.img_hi >= T.pane_rows)
-		T.img_hi = T.pane_rows - 1;
-	for (y = T.img_lo; y <= T.img_hi; y++)
-		mark_dirty_row(y);
-	T.img_dirty = 1;
+	{
+		int lo = (int)(y0 / T.cell_h);
+		int hi = (int)((y1 - 1) / T.cell_h);
+
+		if (hi >= T.pane_rows)
+			hi = T.pane_rows - 1;
+		term_img_union(T.pane_left * TM_CW + (int)x0,
+			       T.pane_top + (int)y0, (int)(x1 - x0),
+			       (int)(y1 - y0), lo, hi);
+		for (y = lo; y <= hi; y++)
+			mark_dirty_row(y);
+	}
 	T.need_draw = 1;
 fail:
 	if (have_mask && mask.owned)
@@ -6193,8 +6290,11 @@ static void term_sixel_ensure_room(void)
 	if (!T.six_ok || !T.sixel_scroll || T.scroll_bot <= T.scroll_top)
 		return;
 	limit = (T.scroll_bot + 1) * T.cell_h;
+	if (limit > P.h)
+		limit = P.h;
 	region_rows = T.scroll_bot - T.scroll_top + 1;
-	while (T.six.y + 6 > limit && T.six_scrolled < region_rows)
+	while (T.six.y < T.six.maxh && T.six.y + 6 > limit &&
+	       T.six_scrolled < region_rows)
 	{
 		pane_scroll_up();
 		T.six.y -= T.cell_h;
@@ -6204,6 +6304,18 @@ static void term_sixel_ensure_room(void)
 		T.six_top -= T.cell_h;
 		if (T.six_top < 0)
 			T.six_top = 0;
+		/* A raster clip bottom moves with the scrolled image, clamped
+		 * to the scrolling region below.  Without a raster maxh is
+		 * already the region bottom and stays there. */
+		if (T.six.have_raster)
+		{
+			T.six.raster_bottom -= T.cell_h;
+			T.six.maxh = T.six.raster_bottom;
+			if (T.six.maxh > limit)
+				T.six.maxh = limit;
+			if (T.six.maxh < 0)
+				T.six.maxh = 0;
+		}
 		T.six_scrolled++;
 	}
 }
@@ -6211,7 +6323,7 @@ static void term_sixel_ensure_room(void)
 static void term_sixel_begin(int p1, int p2, int p3)
 {
 	sixel_config cfg;
-	int ox, oy;
+	int ox, oy, clip_h;
 
 	T.six_on = 0;
 	T.six_ok = 0;
@@ -6236,11 +6348,16 @@ static void term_sixel_begin(int p1, int p2, int p3)
 		ox = P.w;
 	if (oy > P.h)
 		oy = P.h;
+	clip_h = T.sixel_scroll ? (T.scroll_bot + 1) * T.cell_h : P.h;
+	if (clip_h > P.h)
+		clip_h = P.h;
+	if (clip_h < 0)
+		clip_h = 0;
 	memset(&cfg, 0, sizeof cfg);
 	cfg.pix = P.pix;
 	cfg.stride = P.stride;
 	cfg.width = P.w;
-	cfg.height = P.h;
+	cfg.height = clip_h;
 	cfg.ox = ox;
 	cfg.oy = 0;
 	cfg.p1 = p1;
@@ -6256,9 +6373,7 @@ static void term_sixel_begin(int p1, int p2, int p3)
 	T.six.y = oy;
 	T.six.bottom = oy;
 	T.six.right = ox;
-	T.six.maxh = T.sixel_scroll ? (T.scroll_bot + 1) * T.cell_h : P.h;
-	if (T.six.maxh > P.h)
-		T.six.maxh = P.h;
+	T.six.maxh = clip_h;
 	T.six_top = oy;
 	T.six_origin_row = T.cur_row;
 	T.six_scrolled = 0;
@@ -6314,16 +6429,14 @@ static void term_sixel_end(void)
 		bot = P.h;
 	if (right > left && bot > top)
 	{
-		T.img_x = T.pane_left * TM_CW + left;
-		T.img_y = T.pane_top + top;
-		T.img_w = right - left;
-		T.img_h = bot - top;
-		T.img_lo = top / T.cell_h;
-		T.img_hi = (bot - 1) / T.cell_h;
-		if (T.img_hi >= T.pane_rows)
-			T.img_hi = T.pane_rows - 1;
-		T.img_dirty = 1;
-		for (r = T.img_lo; r <= T.img_hi; r++)
+		int hi = (bot - 1) / T.cell_h;
+
+		if (hi >= T.pane_rows)
+			hi = T.pane_rows - 1;
+		term_img_union(T.pane_left * TM_CW + left,
+			       T.pane_top + top, right - left, bot - top,
+			       top / T.cell_h, hi);
+		for (r = top / T.cell_h; r <= hi; r++)
 			mark_dirty_row(r);
 	}
 	mark_dirty_row(T.cur_row);

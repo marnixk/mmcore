@@ -52,6 +52,7 @@ typedef struct {
 
 	int x, y;          /* current pixel position (target coordinates) */
 	int maxw, maxh;    /* clip box in image coordinates */
+	int raster_bottom; /* unclamped raster bottom, follows scroll */
 	int have_raster;   /* both Ph and Pv were supplied */
 	int bottom, right; /* touched extent + 1, for the caller's dirty box */
 
