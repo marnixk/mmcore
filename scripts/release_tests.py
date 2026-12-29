@@ -395,6 +395,7 @@ RULES: tuple[Rule, ...] = (
             "tests/test_macos_tls.py",
             "tests/test_pizero2_release.py",
             "tests/test_windows_release.py",
+            "tests/test_windows_sdl_packaging.py",
             "tests/test_framebuffer_release.py",
         ),
         "release / installer scripts changed",
