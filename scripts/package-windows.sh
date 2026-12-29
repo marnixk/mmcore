@@ -87,6 +87,7 @@ find_dll() {
 	for p in \
 		"$("${CC}" -print-prog-name="${name}" 2>/dev/null || true)" \
 		"$(dirname "$(command -v "${CC}" 2>/dev/null || true)")/${name}" \
+		"$(dirname "${SDL2_DLL}")/${name}" \
 		"${MINGW_PREFIX:-}/bin/${name}" \
 		"/mingw64/bin/${name}" \
 		"/clang64/bin/${name}"; do
@@ -150,6 +151,16 @@ fi
 verify_dlls_staged "${EXE}"
 [ -f "${STAGE}/SDL2.dll" ] && verify_dlls_staged "${STAGE}/SDL2.dll"
 
+# MSYS2 now provides SDL2 as sdl2-compat, which loads SDL3.dll at runtime.
+# SDL3.dll therefore does not appear in SDL2.dll's PE import table.
+if [ -f "${STAGE}/SDL2.dll" ] \
+	&& LC_ALL=C grep -a -q -F 'sdl2-compat' "${STAGE}/SDL2.dll" \
+	&& LC_ALL=C grep -a -q -F 'SDL3.dll' "${STAGE}/SDL2.dll"; then
+	stage_dll SDL3.dll
+	[ -f "${STAGE}/SDL3.dll" ] \
+		|| die "SDL2.dll is sdl2-compat but its runtime dependency SDL3.dll was not found"
+fi
+
 cat > "${STAGE}/README.txt" <<'EOF'
 mmcore for Windows (x86_64)
 ===========================
@@ -158,7 +169,7 @@ Colour Maximite 2 compatible BASIC interpreter. Run mmcore.exe: a window
 opens with the BASIC prompt. Type in the SDL window once it is focused.
 Redirected stdin (pipes/files) is also read, for scripting.
 
-Keep mmcore.exe, SDL2.dll, and libwinpthread-1.dll in the same folder.
+Keep mmcore.exe and all bundled DLLs in the same folder.
 mmcore.ico is the application icon (the .exe also carries it as a resource).
 
 Usage
